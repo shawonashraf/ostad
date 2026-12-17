@@ -4,6 +4,8 @@ mod runner;
 mod shagred;
 mod tui;
 
+use std::io::IsTerminal;
+
 use anyhow::{Result, bail};
 use clap::Parser;
 
@@ -27,6 +29,12 @@ fn run() -> Result<()> {
 }
 
 fn cmd_setup() -> Result<()> {
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "`ostad setup` needs an interactive terminal, but stdin is not a TTY. \
+             Run it directly in your terminal, not through a pipe or command runner."
+        );
+    }
     let db = db::Db::open_default()?;
     match tui::run_wizard(db)? {
         tui::Outcome::Saved { profile, scope } => {
