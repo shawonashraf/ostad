@@ -1,5 +1,6 @@
-//! Interactive ratatui wizard for `ostad setup`: pick a profile, pick a
-//! scope, type in base URL / API key / model name, review and save.
+//! Interactive ratatui wizard for `ostad setup`: pick an existing provider
+//! or name a new one, type in base URL / API key, test the connection, and
+//! review before saving into the TOML provider store.
 
 use std::io::Stdout;
 use std::time::Duration;
@@ -14,32 +15,28 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use super::{install_panic_hook, render_list, setup_terminal, teardown_terminal};
-use crate::db::Db;
+use crate::config::{self, Config, Provider};
+use crate::endpoint::ModelInfo;
 use crate::mask_api_key;
 
 /// What the wizard ended with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
-    /// A configuration was upserted into the database.
-    Saved { profile: String, scope: String },
+    /// A provider was upserted into the config and saved to disk.
+    Saved { name: String },
     /// The user backed out without saving.
     Cancelled,
 }
 
-const NEW_PROFILE: &str = "+ New profile…";
-const CUSTOM_SCOPE: &str = "+ Custom scope…";
-const SCOPE_CHOICES: [&str; 4] = ["global", "claude", "codex", "vibe"];
+const NEW_PROVIDER: &str = "+ New provider…";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
-    ProfileList,
-    ProfileNew,
-    ScopeList,
-    ScopeCustom,
+    ProviderList,
+    Name,
     BaseUrl,
     ApiKey,
-    ModelName,
-    ContextWindow,
+    ConnTest,
     Review,
 }
 
@@ -47,13 +44,11 @@ impl Step {
     /// (step number, label) for the header line.
     fn progress(&self) -> (u8, &'static str) {
         match self {
-            Step::ProfileList | Step::ProfileNew => (1, "Profile"),
-            Step::ScopeList | Step::ScopeCustom => (2, "Scope"),
-            Step::BaseUrl => (3, "Base URL"),
-            Step::ApiKey => (4, "API key"),
-            Step::ModelName => (5, "Model name"),
-            Step::ContextWindow => (6, "Context window"),
-            Step::Review => (7, "Review & save"),
+            Step::ProviderList | Step::Name => (1, "Provider"),
+            Step::BaseUrl => (2, "Base URL"),
+            Step::ApiKey => (3, "API key"),
+            Step::ConnTest => (4, "Connection test"),
+            Step::Review => (5, "Review & save"),
         }
     }
 }
@@ -61,73 +56,297 @@ impl Step {
 /// Which field a text-input step commits into.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TextStep {
-    Profile,
-    Scope,
+    Name,
     BaseUrl,
     ApiKey,
-    ModelName,
-    ContextWindow,
+}
+
+/// The outcome of the connection test, once it has run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConnTest {
+    /// Not run yet; the terminal loop runs the fetch on the next pass.
+    Pending,
+    /// The listing came back; `examples` holds up to three model ids.
+    Passed { count: usize, examples: Vec<String> },
+    /// The endpoint could not be reached or answered; saving is never blocked.
+    Failed(String),
+}
+
+impl ConnTest {
+    fn is_pending(&self) -> bool {
+        matches!(self, ConnTest::Pending)
+    }
+}
+
+/// What a key press did to the wizard. Saving is only ever an intent: the
+/// terminal loop commits the provider and writes the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyResult {
+    Stay,
+    Cancelled,
+    /// Review was confirmed; the caller commits and saves.
+    Save,
 }
 
 struct Wizard {
-    db: Db,
     step: Step,
-    /// Existing profiles from the database (for step 1).
-    profiles: Vec<String>,
-    profile_idx: usize,
-    scope_idx: usize,
+    /// Existing providers, for step 1 and for pre-filling an edit.
+    providers: Vec<Provider>,
+    provider_idx: usize,
     /// Free-text buffer for the current text step.
     input: String,
-    /// The configuration being assembled.
-    profile: String,
-    scope: String,
+    /// The provider being assembled.
+    name: String,
     base_url: String,
     api_key: String,
-    model_name: String,
-    context_window: Option<i64>,
-    /// True when the context window came from the endpoint's model listing.
-    context_detected: bool,
-    /// True when (profile, scope) already existed and is being edited.
+    /// True when an existing provider is being edited (and will be overwritten).
     editing: bool,
+    /// The connection-test outcome for the current base URL / API key.
+    test: ConnTest,
     /// Validation message for the current step, cleared on every key.
     error: Option<String>,
 }
 
 impl Wizard {
-    fn new(db: Db, profiles: Vec<String>) -> Self {
-        let (step, input) = if profiles.is_empty() {
-            // Nothing configured yet: go straight to naming a new profile.
-            (Step::ProfileNew, "default".to_string())
+    fn new(providers: Vec<Provider>) -> Self {
+        let (step, input) = if providers.is_empty() {
+            // Nothing configured yet: go straight to naming a new provider.
+            (Step::Name, String::new())
         } else {
-            (Step::ProfileList, String::new())
+            (Step::ProviderList, String::new())
         };
         Self {
-            db,
             step,
-            profiles,
-            profile_idx: 0,
-            scope_idx: 0,
+            providers,
+            provider_idx: 0,
             input,
-            profile: String::new(),
-            scope: String::new(),
+            name: String::new(),
             base_url: String::new(),
             api_key: String::new(),
-            model_name: String::new(),
-            context_window: None,
-            context_detected: false,
             editing: false,
+            test: ConnTest::Pending,
             error: None,
+        }
+    }
+
+    fn handle_key(&mut self, key: KeyEvent) -> KeyResult {
+        self.error = None;
+        // Ctrl+C always cancels, even in raw mode where it is not a signal.
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            return KeyResult::Cancelled;
+        }
+        match self.step {
+            Step::ProviderList => self.provider_list_keys(key),
+            Step::Name => self.text_step_keys(key, TextStep::Name),
+            Step::BaseUrl => self.text_step_keys(key, TextStep::BaseUrl),
+            Step::ApiKey => self.text_step_keys(key, TextStep::ApiKey),
+            Step::ConnTest => self.conn_test_keys(key),
+            Step::Review => self.review_keys(key),
+        }
+    }
+
+    fn provider_list_keys(&mut self, key: KeyEvent) -> KeyResult {
+        let last = self.providers.len(); // index of the "+ New provider…" item
+        match key.code {
+            KeyCode::Esc => KeyResult::Cancelled,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.provider_idx = self.provider_idx.saturating_sub(1);
+                KeyResult::Stay
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.provider_idx = (self.provider_idx + 1).min(last);
+                KeyResult::Stay
+            }
+            KeyCode::Enter | KeyCode::Tab => {
+                if self.provider_idx < last {
+                    self.start_editing(self.provider_idx);
+                } else {
+                    // Start clean: never carry a previously edited provider's
+                    // fields over into a new one.
+                    self.editing = false;
+                    self.name = String::new();
+                    self.base_url = String::new();
+                    self.api_key = String::new();
+                    self.step = Step::Name;
+                    self.input = String::new();
+                }
+                KeyResult::Stay
+            }
+            _ => KeyResult::Stay,
+        }
+    }
+
+    /// Pick an existing provider: pre-fill its fields and move to the base
+    /// URL, which the user may change (the save overwrites in place).
+    fn start_editing(&mut self, idx: usize) {
+        let existing = self.providers[idx].clone();
+        self.name = existing.name;
+        self.base_url = existing.base_url;
+        self.api_key = existing.api_key;
+        self.editing = true;
+        self.step = Step::BaseUrl;
+        self.input = self.base_url.clone();
+    }
+
+    fn text_step_keys(&mut self, key: KeyEvent, which: TextStep) -> KeyResult {
+        match key.code {
+            KeyCode::Esc => KeyResult::Cancelled,
+            KeyCode::Tab | KeyCode::Enter => {
+                if self.commit_text(which) {
+                    self.advance_from(which);
+                }
+                KeyResult::Stay
+            }
+            KeyCode::BackTab => {
+                self.go_back();
+                KeyResult::Stay
+            }
+            KeyCode::Char(c) => {
+                self.input.push(c);
+                KeyResult::Stay
+            }
+            KeyCode::Backspace => {
+                self.input.pop();
+                KeyResult::Stay
+            }
+            _ => KeyResult::Stay,
+        }
+    }
+
+    fn conn_test_keys(&mut self, key: KeyEvent) -> KeyResult {
+        match key.code {
+            KeyCode::Esc => KeyResult::Cancelled,
+            KeyCode::Enter | KeyCode::Tab => {
+                self.step = Step::Review;
+                KeyResult::Stay
+            }
+            KeyCode::BackTab => {
+                self.go_back();
+                KeyResult::Stay
+            }
+            _ => KeyResult::Stay,
+        }
+    }
+
+    fn review_keys(&mut self, key: KeyEvent) -> KeyResult {
+        match key.code {
+            KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => KeyResult::Save,
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => KeyResult::Cancelled,
+            KeyCode::BackTab => {
+                self.go_back();
+                KeyResult::Stay
+            }
+            _ => KeyResult::Stay,
+        }
+    }
+
+    /// Record the fetch result; called by the terminal loop while the test
+    /// is pending. Success keeps the step and shows the listing; failure
+    /// keeps the step and shows a warning — either way Enter moves on.
+    fn finish_fetch(&mut self, result: Result<Vec<ModelInfo>>) {
+        self.test = match result {
+            Ok(models) => ConnTest::Passed {
+                count: models.len(),
+                examples: models.iter().take(3).map(|m| m.id.clone()).collect(),
+            },
+            Err(err) => ConnTest::Failed(format!("{err:#}")),
+        };
+    }
+
+    /// Validate and store the current text buffer, returning false if invalid.
+    fn commit_text(&mut self, which: TextStep) -> bool {
+        let value = self.input.trim().to_string();
+        if value.is_empty() {
+            self.error = Some("This field is required — type something first.".to_string());
+            return false;
+        }
+        match which {
+            TextStep::Name => {
+                if let Err(err) = check_name(&value) {
+                    self.error = Some(err);
+                    return false;
+                }
+                self.name = value;
+            }
+            TextStep::BaseUrl => self.base_url = value,
+            TextStep::ApiKey => self.api_key = value,
+        }
+        true
+    }
+
+    fn advance_from(&mut self, which: TextStep) {
+        match which {
+            TextStep::Name => {
+                self.step = Step::BaseUrl;
+                self.input = self.base_url.clone();
+            }
+            TextStep::BaseUrl => {
+                self.step = Step::ApiKey;
+                self.input = self.api_key.clone();
+            }
+            TextStep::ApiKey => {
+                self.step = Step::ConnTest;
+                self.test = ConnTest::Pending;
+            }
+        }
+    }
+
+    fn go_back(&mut self) {
+        self.step = match self.step {
+            Step::ProviderList => Step::ProviderList,
+            Step::Name => {
+                if self.providers.is_empty() {
+                    Step::Name
+                } else {
+                    Step::ProviderList
+                }
+            }
+            Step::BaseUrl => {
+                if self.editing {
+                    Step::ProviderList
+                } else {
+                    Step::Name
+                }
+            }
+            Step::ApiKey => Step::BaseUrl,
+            Step::ConnTest => Step::ApiKey,
+            Step::Review => Step::ConnTest,
+        };
+        // Re-seed the input buffer for text steps.
+        match self.step {
+            Step::Name => self.input = self.name.clone(),
+            Step::BaseUrl => self.input = self.base_url.clone(),
+            Step::ApiKey => self.input = self.api_key.clone(),
+            _ => {}
         }
     }
 }
 
-/// Run the wizard to completion. Returns the outcome (saved or cancelled).
-pub fn run_wizard(db: Db) -> Result<Outcome> {
+/// Validate a candidate provider name by running it through `Provider::new`,
+/// which owns the name rules. The stand-ins for the fields not collected yet
+/// are valid under every rule `Provider::new` applies today, so any error is
+/// about the name.
+fn check_name(name: &str) -> std::result::Result<(), String> {
+    Provider::new(name, "https://placeholder.invalid", "placeholder").map(|_| ())
+}
+
+/// Build the provider from the wizard's fields and upsert it into `config`,
+/// returning the stored name. Validation already happened at each step, so
+/// this only fails if the rules ever drift.
+fn commit(w: &Wizard, config: &mut Config) -> std::result::Result<String, String> {
+    let provider = Provider::new(&w.name, &w.base_url, &w.api_key)?;
+    let name = provider.name.clone();
+    config.upsert(provider);
+    Ok(name)
+}
+
+/// Run the wizard to completion. Takes the loaded config, upserts on save,
+/// and persists through `config::save`.
+pub fn run_wizard(mut config: Config) -> Result<Outcome> {
     install_panic_hook();
-    let profiles = db.profiles()?;
-    let mut wizard = Wizard::new(db, profiles);
+    let mut wizard = Wizard::new(config.providers.clone());
     let mut terminal = setup_terminal()?;
-    let result = run_loop(&mut terminal, &mut wizard);
+    let result = run_loop(&mut terminal, &mut wizard, &mut config, &crate::endpoint::list_models);
     teardown_terminal();
     result
 }
@@ -135,283 +354,41 @@ pub fn run_wizard(db: Db) -> Result<Outcome> {
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     wizard: &mut Wizard,
+    config: &mut Config,
+    fetch: &dyn Fn(&str, &str) -> Result<Vec<ModelInfo>>,
 ) -> Result<Outcome> {
     loop {
         terminal.draw(|frame| draw(frame, wizard))?;
+        if wizard.step == Step::ConnTest && wizard.test.is_pending() {
+            // Draw first so the "testing" message is on screen while the
+            // synchronous fetch blocks.
+            let result = fetch(&wizard.base_url, &wizard.api_key);
+            wizard.finish_fetch(result);
+            continue;
+        }
         if !event::poll(Duration::from_millis(250))? {
             continue;
         }
-        if let Event::Key(key) = event::read()?
-            && let Some(outcome) = handle_key(wizard, key)
-        {
-            return Ok(outcome);
-        }
-    }
-}
-
-/// Returns Some(outcome) when the wizard is done (saved or cancelled).
-fn handle_key(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
-    w.error = None;
-    // Ctrl+C always cancels, even in raw mode where it is not a signal.
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return Some(Outcome::Cancelled);
-    }
-    match w.step {
-        Step::ProfileList => profile_list_keys(w, key),
-        Step::ProfileNew => text_step_keys(w, key, TextStep::Profile),
-        Step::ScopeList => scope_list_keys(w, key),
-        Step::ScopeCustom => text_step_keys(w, key, TextStep::Scope),
-        Step::BaseUrl => text_step_keys(w, key, TextStep::BaseUrl),
-        Step::ApiKey => text_step_keys(w, key, TextStep::ApiKey),
-        Step::ModelName => text_step_keys(w, key, TextStep::ModelName),
-        Step::ContextWindow => text_step_keys(w, key, TextStep::ContextWindow),
-        Step::Review => review_keys(w, key),
-    }
-}
-
-fn profile_list_keys(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
-    let last = w.profiles.len(); // index of the "+ New profile…" item
-    match key.code {
-        KeyCode::Esc => Some(Outcome::Cancelled),
-        KeyCode::Up | KeyCode::Char('k') => {
-            w.profile_idx = w.profile_idx.saturating_sub(1);
-            None
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            w.profile_idx = (w.profile_idx + 1).min(last);
-            None
-        }
-        KeyCode::Enter | KeyCode::Tab => {
-            if w.profile_idx < last {
-                w.profile = w.profiles[w.profile_idx].clone();
-                w.step = Step::ScopeList;
-            } else {
-                w.step = Step::ProfileNew;
-                w.input = "default".to_string();
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn scope_list_keys(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
-    let last = SCOPE_CHOICES.len(); // index of the "+ Custom scope…" item
-    match key.code {
-        KeyCode::Esc => Some(Outcome::Cancelled),
-        KeyCode::Up | KeyCode::Char('k') => {
-            w.scope_idx = w.scope_idx.saturating_sub(1);
-            None
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            w.scope_idx = (w.scope_idx + 1).min(last);
-            None
-        }
-        KeyCode::Enter | KeyCode::Tab => {
-            if w.scope_idx < last {
-                w.scope = SCOPE_CHOICES[w.scope_idx].to_string();
-                enter_base_url(w);
-            } else {
-                w.step = Step::ScopeCustom;
-                w.input = String::new();
-            }
-            None
-        }
-        KeyCode::BackTab => {
-            go_back(w);
-            None
-        }
-        _ => None,
-    }
-}
-
-fn text_step_keys(w: &mut Wizard, key: KeyEvent, which: TextStep) -> Option<Outcome> {
-    match key.code {
-        KeyCode::Esc => Some(Outcome::Cancelled),
-        KeyCode::Tab | KeyCode::Enter => {
-            if commit_text(w, which) {
-                advance_from(w, which);
-            }
-            None
-        }
-        KeyCode::BackTab => {
-            go_back(w);
-            None
-        }
-        KeyCode::Char(c) => {
-            w.input.push(c);
-            None
-        }
-        KeyCode::Backspace => {
-            w.input.pop();
-            None
-        }
-        _ => None,
-    }
-}
-
-fn review_keys(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
-    match key.code {
-        KeyCode::Char('y') | KeyCode::Char('Y') | KeyCode::Enter => {
-            match w.db.upsert_config(
-                &w.profile,
-                &w.scope,
-                &w.base_url,
-                &w.api_key,
-                &w.model_name,
-                w.context_window,
-            ) {
-                Ok(()) => Some(Outcome::Saved {
-                    profile: w.profile.clone(),
-                    scope: w.scope.clone(),
-                }),
-                Err(err) => {
-                    w.error = Some(format!("could not save: {err:#}"));
-                    None
-                }
-            }
-        }
-        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => Some(Outcome::Cancelled),
-        KeyCode::BackTab => {
-            go_back(w);
-            None
-        }
-        _ => None,
-    }
-}
-
-/// Validate and store the current text buffer, returning false if invalid.
-fn commit_text(w: &mut Wizard, which: TextStep) -> bool {
-    let value = w.input.trim().to_string();
-    match which {
-        TextStep::ContextWindow => {
-            // Optional field: empty means "leave it unset".
-            if value.is_empty() {
-                w.context_window = None;
-                true
-            } else {
-                match value.parse::<i64>() {
-                    Ok(n) if n > 0 => {
-                        w.context_window = Some(n);
-                        true
+        if let Event::Key(key) = event::read()? {
+            match wizard.handle_key(key) {
+                KeyResult::Cancelled => return Ok(Outcome::Cancelled),
+                KeyResult::Save => {
+                    let name = match commit(wizard, config) {
+                        Ok(name) => name,
+                        Err(err) => {
+                            wizard.error = Some(err);
+                            continue;
+                        }
+                    };
+                    if let Err(err) = config::save(config) {
+                        wizard.error = Some(format!("could not save: {err:#}"));
+                        continue;
                     }
-                    _ => {
-                        w.error = Some(
-                            "Context window must be a positive whole number of tokens, or empty to skip."
-                                .to_string(),
-                        );
-                        false
-                    }
+                    return Ok(Outcome::Saved { name });
                 }
+                KeyResult::Stay => {}
             }
         }
-        _ => {
-            if value.is_empty() {
-                w.error = Some("This field is required — type something first.".to_string());
-                return false;
-            }
-            match which {
-                TextStep::Profile => w.profile = value,
-                TextStep::Scope => w.scope = value,
-                TextStep::BaseUrl => w.base_url = value,
-                TextStep::ApiKey => w.api_key = value,
-                TextStep::ModelName => w.model_name = value,
-                TextStep::ContextWindow => {}
-            }
-            true
-        }
-    }
-}
-
-fn advance_from(w: &mut Wizard, which: TextStep) {
-    match which {
-        TextStep::Profile => w.step = Step::ScopeList,
-        TextStep::Scope => enter_base_url(w),
-        TextStep::BaseUrl => {
-            w.step = Step::ApiKey;
-            w.input = w.api_key.clone();
-        }
-        TextStep::ApiKey => {
-            w.step = Step::ModelName;
-            w.input = w.model_name.clone();
-        }
-        TextStep::ModelName => {
-            w.step = Step::ContextWindow;
-            w.context_detected = false;
-            // The endpoint's own number beats anything typed earlier.
-            if let Some(max) =
-                crate::endpoint::max_input_tokens(&w.base_url, &w.api_key, &w.model_name)
-            {
-                w.context_window = Some(max);
-                w.context_detected = true;
-            }
-            w.input = context_window_input(w.context_window);
-        }
-        TextStep::ContextWindow => w.step = Step::Review,
-    }
-}
-
-fn context_window_input(window: Option<i64>) -> String {
-    match window {
-        Some(n) => n.to_string(),
-        None => String::new(),
-    }
-}
-
-/// Move from the scope step into the base-URL step, pre-filling existing
-/// values when this (profile, scope) pair is already configured.
-fn enter_base_url(w: &mut Wizard) {
-    w.editing = false;
-    if let Ok(Some(existing)) = w.db.get_config(&w.profile, &w.scope) {
-        w.base_url = existing.base_url;
-        w.api_key = existing.api_key;
-        w.model_name = existing.model_name;
-        w.context_window = existing.context_window;
-        w.editing = true;
-    }
-    w.step = Step::BaseUrl;
-    w.input = w.base_url.clone();
-}
-
-fn go_back(w: &mut Wizard) {
-    w.step = match w.step {
-        Step::ProfileList => Step::ProfileList,
-        Step::ProfileNew => {
-            if w.profiles.is_empty() {
-                Step::ProfileNew
-            } else {
-                Step::ProfileList
-            }
-        }
-        Step::ScopeList => {
-            if w.profiles.is_empty() {
-                Step::ProfileNew
-            } else {
-                Step::ProfileList
-            }
-        }
-        Step::ScopeCustom => Step::ScopeList,
-        Step::BaseUrl => Step::ScopeList,
-        Step::ApiKey => Step::BaseUrl,
-        Step::ModelName => Step::ApiKey,
-        Step::ContextWindow => Step::ModelName,
-        Step::Review => Step::ContextWindow,
-    };
-    // Re-seed the input buffer for text steps.
-    match w.step {
-        Step::ProfileNew => {
-            w.input = if w.profile.is_empty() {
-                "default".to_string()
-            } else {
-                w.profile.clone()
-            }
-        }
-        Step::ScopeCustom => w.input = w.scope.clone(),
-        Step::BaseUrl => w.input = w.base_url.clone(),
-        Step::ApiKey => w.input = w.api_key.clone(),
-        Step::ModelName => w.input = w.model_name.clone(),
-        Step::ContextWindow => w.input = context_window_input(w.context_window),
-        _ => {}
     }
 }
 
@@ -419,7 +396,7 @@ fn go_back(w: &mut Wizard) {
 // Rendering
 // ---------------------------------------------------------------------------
 
-fn draw(frame: &mut ratatui::Frame<'_>, w: &mut Wizard) {
+fn draw(frame: &mut ratatui::Frame<'_>, w: &Wizard) {
     let area = frame.area();
     let width = area.width.clamp(44, 68).min(area.width);
     let height = area.height.clamp(12, 18).min(area.height);
@@ -434,7 +411,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, w: &mut Wizard) {
     let (num, label) = w.step.progress();
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(format!(" ostad setup · Step {num}/7 · {label} "));
+        .title(format!(" ostad setup · Step {num}/5 · {label} "));
     let inner = block.inner(block_area);
     frame.render_widget(block, block_area);
 
@@ -451,38 +428,24 @@ fn draw(frame: &mut ratatui::Frame<'_>, w: &mut Wizard) {
     draw_hints(frame, chunks[3], w);
 }
 
-fn draw_content(frame: &mut ratatui::Frame<'_>, area: Rect, w: &mut Wizard) {
+fn draw_content(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     match w.step {
-        Step::ProfileList => {
-            let mut items: Vec<String> = w.profiles.clone();
-            items.push(NEW_PROFILE.to_string());
-            let idx = w.profile_idx;
-            render_list(frame, area, &items, idx);
+        Step::ProviderList => {
+            let mut items: Vec<String> = w.providers.iter().map(|p| p.name.clone()).collect();
+            items.push(NEW_PROVIDER.to_string());
+            render_list(frame, area, &items, w.provider_idx);
         }
-        Step::ScopeList => {
-            let mut items: Vec<String> = SCOPE_CHOICES.iter().map(|s| s.to_string()).collect();
-            items.push(CUSTOM_SCOPE.to_string());
-            let idx = w.scope_idx;
-            render_list(frame, area, &items, idx);
-        }
-        Step::ProfileNew
-        | Step::ScopeCustom
-        | Step::BaseUrl
-        | Step::ApiKey
-        | Step::ModelName
-        | Step::ContextWindow => render_text_input(frame, area, w),
+        Step::Name | Step::BaseUrl | Step::ApiKey => render_text_input(frame, area, w),
+        Step::ConnTest => render_conn_test(frame, area, w),
         Step::Review => render_review(frame, area, w),
     }
 }
 
 fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     let label = match w.step {
-        Step::ProfileNew => "New profile name",
-        Step::ScopeCustom => "New scope name",
+        Step::Name => "Provider name",
         Step::BaseUrl => "Base URL",
         Step::ApiKey => "API key",
-        Step::ModelName => "Model name",
-        Step::ContextWindow => "Context window (optional)",
         _ => return,
     };
     let masked = w.step == Step::ApiKey;
@@ -500,14 +463,9 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     frame.render_widget(Paragraph::new(line), chunks[0]);
 
     let hint = match w.step {
-        Step::ApiKey => "Stored as-is; only ever displayed masked.",
-        Step::ProfileNew => "Short name like 'default', 'local', 'cloud'.",
-        Step::ScopeCustom => "Any scope name; 'global' covers every shagred in the profile.",
+        Step::Name => "Short name like 'default', 'local', 'cloud'.",
         Step::BaseUrl => "e.g. http://localhost:2023/litellm",
-        Step::ContextWindow if w.context_detected => {
-            "Detected from the endpoint: the model's maximum input context. Override, or clear to skip."
-        }
-        Step::ContextWindow => "Max context tokens, e.g. 1048576. Enter on empty to skip.",
+        Step::ApiKey => "Stored as-is; only ever displayed masked.",
         _ => "",
     };
     if !hint.is_empty() {
@@ -522,25 +480,63 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     }
 }
 
+fn render_conn_test(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
+    let lines = match &w.test {
+        ConnTest::Pending => vec![Line::from(Span::styled(
+            "Testing connection…",
+            Style::new().fg(Color::DarkGray),
+        ))],
+        ConnTest::Passed { count, examples } => {
+            let mut lines = vec![Line::from(Span::styled(
+                format!(
+                    "✓ Connected: {count} model{} found",
+                    if *count == 1 { "" } else { "s" }
+                ),
+                Style::new().fg(Color::Green),
+            ))];
+            lines.extend(examples.iter().map(|id| Line::from(format!("  · {id}"))));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Enter to continue.",
+                Style::new().fg(Color::DarkGray),
+            )));
+            lines
+        }
+        ConnTest::Failed(err) => vec![
+            Line::from(Span::styled(
+                "⚠ Could not test the connection; you can still save.",
+                Style::new().fg(Color::Yellow),
+            )),
+            Line::from(err.clone()),
+            Line::from(""),
+            Line::from(Span::styled(
+                "Enter to continue.",
+                Style::new().fg(Color::DarkGray),
+            )),
+        ],
+    };
+    frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), area);
+}
+
 fn render_review(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     let note = if w.editing {
-        "This will OVERWRITE the existing configuration."
+        "This will OVERWRITE the existing provider."
     } else {
-        "This will create a new configuration."
+        "This will create a new provider."
+    };
+    let connection = match &w.test {
+        ConnTest::Passed { count, .. } => format!(
+            "✓ Connected: {count} model{} found",
+            if *count == 1 { "" } else { "s" }
+        ),
+        ConnTest::Failed(err) => format!("⚠ Not verified: {err}"),
+        ConnTest::Pending => "Not run yet".to_string(),
     };
     let lines = vec![
-        Line::from(format!("Profile : {}", w.profile)),
-        Line::from(format!("Scope   : {}", w.scope)),
-        Line::from(format!("Base URL: {}", w.base_url)),
-        Line::from(format!("API key : {}", mask_api_key(&w.api_key))),
-        Line::from(format!("Model   : {}", w.model_name)),
-        Line::from(format!(
-            "Context : {}",
-            match w.context_window {
-                Some(n) => format!("{n} tokens"),
-                None => "(agent default)".to_string(),
-            }
-        )),
+        Line::from(format!("Name       : {}", w.name)),
+        Line::from(format!("Base URL   : {}", w.base_url)),
+        Line::from(format!("API key    : {}", mask_api_key(&w.api_key))),
+        Line::from(format!("Connection : {connection}")),
         Line::from(""),
         Line::from(note),
         Line::from(""),
@@ -560,11 +556,11 @@ fn draw_status(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     } else if w.editing
         && matches!(
             w.step,
-            Step::BaseUrl | Step::ApiKey | Step::ModelName | Step::ContextWindow | Step::Review
+            Step::BaseUrl | Step::ApiKey | Step::ConnTest | Step::Review
         )
     {
         Line::from(Span::styled(
-            format!("Editing existing configuration for {}/{}.", w.profile, w.scope),
+            format!("Editing existing provider '{}'.", w.name),
             Style::new().fg(Color::Yellow),
         ))
     } else {
@@ -574,10 +570,10 @@ fn draw_status(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
 }
 
 fn draw_hints(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
+    // Only advertise Shift+Tab where a handler actually exists.
     let hint = match w.step {
-        Step::ProfileList | Step::ScopeList => {
-            "↑/↓ move · Enter/Tab select · Shift+Tab back · Esc/Ctrl+C quit"
-        }
+        Step::ProviderList => "↑/↓ move · Enter/Tab select · Esc/Ctrl+C quit",
+        Step::Name if w.providers.is_empty() => "Enter/Tab next · Esc/Ctrl+C quit",
         _ => "Enter/Tab next · Shift+Tab back · Esc/Ctrl+C quit",
     };
     frame.render_widget(
@@ -587,4 +583,151 @@ fn draw_hints(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
         ))),
         area,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::row_text;
+    use ratatui::backend::TestBackend;
+
+    fn press(w: &mut Wizard, code: KeyCode) {
+        assert_eq!(w.handle_key(KeyEvent::new(code, KeyModifiers::NONE)), KeyResult::Stay);
+    }
+
+    fn type_into(w: &mut Wizard, text: &str) {
+        for c in text.chars() {
+            press(w, KeyCode::Char(c));
+        }
+    }
+
+    fn models() -> Vec<ModelInfo> {
+        vec![
+            ModelInfo { id: "alpha".into(), context_window: Some(128000) },
+            ModelInfo { id: "beta".into(), context_window: None },
+            ModelInfo { id: "gamma".into(), context_window: None },
+            ModelInfo { id: "delta".into(), context_window: None },
+        ]
+    }
+
+    fn rendered_rows(w: &Wizard) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        terminal.draw(|frame| draw(frame, w)).unwrap();
+        let buf = terminal.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| row_text(&buf, y, buf.area.width))
+            .collect()
+    }
+
+    #[test]
+    fn no_providers_skips_straight_to_the_name_step() {
+        let w = Wizard::new(vec![]);
+        assert!(matches!(w.step, Step::Name));
+        assert!(w.providers.is_empty());
+    }
+
+    #[test]
+    fn name_step_shows_provider_new_errors_inline() {
+        let mut w = Wizard::new(vec![]);
+        type_into(&mut w, "a/b");
+        press(&mut w, KeyCode::Enter);
+        // The error names the rule and the step does not advance.
+        assert!(matches!(w.step, Step::Name));
+        let err = w.error.as_deref().unwrap_or("");
+        assert!(err.contains('/'), "error must name the '/' rule: {err:?}");
+    }
+
+    #[test]
+    fn review_masks_the_api_key() {
+        let mut w = Wizard::new(vec![]);
+        type_into(&mut w, "local");
+        press(&mut w, KeyCode::Enter);
+        type_into(&mut w, "http://localhost:2023/litellm");
+        press(&mut w, KeyCode::Enter);
+        type_into(&mut w, "sk-…9f0e");
+        press(&mut w, KeyCode::Enter);
+        assert!(matches!(w.step, Step::ConnTest));
+        w.finish_fetch(Ok(models()));
+        press(&mut w, KeyCode::Enter);
+        assert!(matches!(w.step, Step::Review));
+        let rows = rendered_rows(&w);
+        assert!(
+            rows.iter().any(|row| row.contains("sk-...9f0e")),
+            "review must show the masked key: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("sk-…9f0e")),
+            "review must never show the full key: {rows:?}"
+        );
+    }
+
+    #[test]
+    fn saving_upserts_by_name() {
+        let mut config = Config::default();
+        config.upsert(Provider::new("litellm", "http://old:2023/v1", "sk-old").unwrap());
+        let mut w = Wizard::new(config.providers.clone());
+        // Pick the existing "litellm": editing mode, fields pre-filled.
+        press(&mut w, KeyCode::Enter);
+        assert!(w.editing);
+        assert_eq!(w.name, "litellm");
+        assert_eq!(w.input, "http://old:2023/v1");
+        assert!(matches!(w.step, Step::BaseUrl));
+        // Replace the base URL.
+        for _ in 0..w.input.chars().count() {
+            press(&mut w, KeyCode::Backspace);
+        }
+        type_into(&mut w, "http://new:2023/v1");
+        press(&mut w, KeyCode::Enter);
+        // The API key arrives pre-filled; accept it.
+        assert_eq!(w.input, "sk-old");
+        press(&mut w, KeyCode::Enter);
+        w.finish_fetch(Ok(models()));
+        press(&mut w, KeyCode::Enter);
+        assert!(matches!(w.step, Step::Review));
+        assert_eq!(w.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)), KeyResult::Save);
+        let name = commit(&w, &mut config).unwrap();
+        assert_eq!(name, "litellm");
+        assert_eq!(config.providers.len(), 1, "upsert must not add a second provider");
+        let saved = config.get("litellm").unwrap();
+        assert_eq!(saved.base_url, "http://new:2023/v1");
+        assert_eq!(saved.api_key, "sk-old");
+    }
+
+    #[test]
+    fn connection_test_failure_never_blocks_saving() {
+        let mut w = Wizard::new(vec![]);
+        type_into(&mut w, "local");
+        press(&mut w, KeyCode::Enter);
+        type_into(&mut w, "http://unreachable:2023/v1");
+        press(&mut w, KeyCode::Enter);
+        type_into(&mut w, "sk-test-key");
+        press(&mut w, KeyCode::Enter);
+        // The key step always hands over to the connection test...
+        assert!(matches!(w.step, Step::ConnTest));
+        assert!(matches!(w.test, ConnTest::Pending));
+        // ...and the outcome of the fetch never blocks the flow.
+        w.finish_fetch(Err(anyhow::anyhow!("could not reach http://unreachable:2023/v1: connection refused")));
+        assert!(matches!(w.step, Step::ConnTest));
+        assert!(matches!(w.test, ConnTest::Failed(_)));
+        // The test screen shows the warning and the error (the error may
+        // wrap, so match a prefix that stays on one rendered row).
+        let rows = rendered_rows(&w);
+        assert!(
+            rows.iter().any(|row| row.contains("could not reach")),
+            "the test screen must show the error: {rows:?}"
+        );
+        press(&mut w, KeyCode::Enter);
+        // Review is reached regardless, and shows the failure note.
+        assert!(matches!(w.step, Step::Review));
+        let rows = rendered_rows(&w);
+        assert!(
+            rows.iter().any(|row| row.contains("Not verified")),
+            "review must show the failure note: {rows:?}"
+        );
+        // Saving still succeeds.
+        assert_eq!(w.handle_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)), KeyResult::Save);
+        let mut config = Config::default();
+        assert_eq!(commit(&w, &mut config).unwrap(), "local");
+        assert_eq!(config.providers.len(), 1);
+    }
 }

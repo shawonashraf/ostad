@@ -37,10 +37,10 @@ fn cmd_setup() -> Result<()> {
              Run it directly in your terminal, not through a pipe or command runner."
         );
     }
-    let db = db::Db::open_default()?;
-    match tui::wizard::run_wizard(db)? {
-        tui::wizard::Outcome::Saved { profile, scope } => {
-            println!("Saved configuration for profile '{profile}' / scope '{scope}'.");
+    let config = config::load()?;
+    match tui::wizard::run_wizard(config)? {
+        tui::wizard::Outcome::Saved { name } => {
+            println!("Saved provider '{name}'.");
         }
         tui::wizard::Outcome::Cancelled => println!("Setup cancelled; nothing was saved."),
     }

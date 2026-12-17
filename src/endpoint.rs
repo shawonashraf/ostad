@@ -15,19 +15,9 @@ pub struct ModelInfo {
     pub context_window: Option<i64>,
 }
 
-/// Transitional: the setup wizard still looks up one model's context window
-/// and treats every failure as "unknown". Drop it once the wizard reads the
-/// listing from `list_models` itself.
-pub fn max_input_tokens(base_url: &str, api_key: &str, model: &str) -> Option<i64> {
-    list_models(base_url, api_key)
-        .ok()?
-        .into_iter()
-        .find(|m| m.id == model)
-        .and_then(|m| m.context_window)
-}
-
 /// Fetch the endpoint's model listing. Errors name the base URL and what
-/// went wrong, because the model picker shows them to the user verbatim.
+/// went wrong, because the model picker and the setup wizard show them to
+/// the user verbatim.
 pub fn list_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>> {
     let body = match fetch_models(base_url, api_key) {
         Ok(body) => body,
@@ -147,12 +137,5 @@ mod tests {
     fn unreachable_endpoint_is_a_fast_clear_error() {
         let err = list_models("http://127.0.0.1:1", "k").unwrap_err().to_string();
         assert!(err.contains("127.0.0.1:1"), "{err}");
-    }
-
-    #[test]
-    fn wrapper_still_swallows_failures() {
-        // Nothing listens on port 1; the transitional wrapper must still
-        // report None rather than panic or surface the error.
-        assert_eq!(max_input_tokens("http://127.0.0.1:1", "k", "m"), None);
     }
 }

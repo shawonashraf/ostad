@@ -119,6 +119,9 @@ impl Db {
     }
 
     /// Insert or replace the configuration for (profile, scope).
+    // Transitional: the setup wizard was the last caller; task 6 switches the
+    // remaining commands off db. Drop the allow once db goes away.
+    #[allow(dead_code)]
     pub fn upsert_config(
         &self,
         profile: &str,
@@ -147,6 +150,8 @@ impl Db {
     }
 
     /// Fetch one (profile, scope) row, if it exists.
+    // Transitional: the setup wizard was the last caller; see upsert_config.
+    #[allow(dead_code)]
     pub fn get_config(&self, profile: &str, scope: &str) -> Result<Option<ConfigRow>> {
         let mut stmt = self.conn.prepare(
             "SELECT profile, scope, base_url, api_key, model_name, context_window
@@ -228,6 +233,8 @@ impl Db {
     }
 
     /// Distinct profile names present in `configs`, sorted.
+    // Transitional: the setup wizard was the last caller; see upsert_config.
+    #[allow(dead_code)]
     pub fn profiles(&self) -> Result<Vec<String>> {
         let mut stmt =
             self.conn.prepare("SELECT DISTINCT profile FROM configs ORDER BY profile")?;
