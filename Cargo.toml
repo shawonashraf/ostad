@@ -2,7 +2,7 @@
 name = "ostad"
 version = "0.1.0"
 edition = "2024"
-description = "Director CLI that launches coding-agent shagreds (claude, codex, vibe) with per-profile model configurations"
+description = "Director CLI that launches coding-agent shagreds (claude, codex, vibe) with provider-based model configurations"
 
 [dependencies]
 anyhow = "1"
@@ -10,7 +10,6 @@ clap = { version = "4", features = ["derive"] }
 crossterm = "0.28"
 dirs = "5"
 ratatui = "0.29"
-rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0.157"
 toml = { version = "0.8", features = ["preserve_order"] }

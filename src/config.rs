@@ -2,9 +2,6 @@
 //! hand-editable file at `<config dir>/ostad/config.toml` (mode 0600),
 //! written atomically through a temp file plus rename. Replaces the old
 //! SQLite `configs` table.
-// Not wired into any command yet; later tasks consume this store. Drop the
-// allow once the CLI uses it.
-#![allow(dead_code)]
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -69,7 +66,9 @@ impl Config {
         }
     }
 
-    /// The provider with this exact name, if any.
+    /// The provider with this exact name, if any. The CLI reaches providers
+    /// by iteration; `get` exists for the wizard's edit-flow tests.
+    #[allow(dead_code)]
     pub fn get(&self, name: &str) -> Option<&Provider> {
         self.providers.iter().find(|p| p.name == name)
     }

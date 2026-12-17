@@ -1,7 +1,4 @@
 //! The model picker: choose a provider, then a model from its live listing.
-// Not wired into any command yet; task 6 wires run_picker into cmd_call.
-// Drop the allow once the CLI uses it.
-#![allow(dead_code)]
 
 use std::io::Stdout;
 use std::time::Duration;
@@ -122,6 +119,9 @@ impl Picker {
         }
     }
 
+    // Only the picker's tests read the finished selection; the run loop
+    // consumes `selected` directly.
+    #[allow(dead_code)]
     fn selection(&self) -> Option<&Selection> {
         self.selected.as_ref()
     }

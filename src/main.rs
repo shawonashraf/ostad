@@ -1,6 +1,5 @@
 mod cli;
 mod config;
-mod db;
 mod endpoint;
 mod runner;
 mod shagred;
@@ -24,9 +23,9 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Setup => cmd_setup(),
-        Command::Call { pairs, extra } => cmd_call(&pairs, &extra),
-        Command::Default { profile } => cmd_default(&profile),
-        Command::List { args } => cmd_list(&args),
+        Command::Call { agent, extra } => cmd_call(&agent, &extra),
+        Command::List => cmd_list(),
+        Command::Remove { name } => cmd_remove(&name),
     }
 }
 
@@ -47,82 +46,72 @@ fn cmd_setup() -> Result<()> {
     Ok(())
 }
 
-fn cmd_call(pairs: &[String], extra: &[String]) -> Result<()> {
-    let args = cli::parse_call_pairs(pairs)?;
-    let shagred = args
-        .shagred
-        .ok_or_else(|| anyhow::anyhow!("missing shagred=<name>; try: ostad call shagred=claude"))?;
-    if !shagred::is_known(&shagred) {
+fn cmd_call(agent: &str, extra: &[String]) -> Result<()> {
+    if !shagred::is_known(agent) {
         bail!(
-            "unknown shagred '{shagred}'; ostad knows: {}",
+            "unknown shagred '{agent}'; ostad knows: {}",
             shagred::KNOWN_SHAGREDS.join(", ")
         );
     }
-    let db = db::Db::open_default()?;
-    let profile = match args.profile {
-        Some(p) => p,
-        None => db.default_profile(),
-    };
-    let cfg = db.resolve(&profile, &shagred)?;
-    let spec = shagred::LaunchSpec {
-        provider_name: cfg.profile.clone(),
-        base_url: cfg.base_url,
-        api_key: cfg.api_key,
-        model: cfg.model_name,
-        context_window: cfg.context_window,
-    };
-    let env = shagred::prepare(&shagred, &spec, &db::runtime_root()?)?;
-    runner::run(&shagred, extra, &env)
-}
-
-fn cmd_default(profile: &str) -> Result<()> {
-    let db = db::Db::open_default()?;
-    db.set_default_profile(profile)?;
-    println!("Default profile set to '{profile}'.");
+    let config = config::load()?;
+    if config.providers.is_empty() {
+        bail!("No providers yet. Run `ostad setup` to add one.");
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "`ostad call` needs an interactive terminal, but stdin is not a TTY. \
+             Run it directly in your terminal, not through a pipe or command runner."
+        );
+    }
+    let providers = config.providers;
+    match tui::picker::run_picker(providers, |p| {
+        endpoint::list_models(&p.base_url, &p.api_key)
+    })? {
+        None => println!("Cancelled; nothing launched."),
+        Some(sel) => {
+            let spec = shagred::LaunchSpec {
+                provider_name: sel.provider.name,
+                base_url: sel.provider.base_url,
+                api_key: sel.provider.api_key,
+                model: sel.model.id,
+                context_window: sel.model.context_window,
+            };
+            let env = shagred::prepare(agent, &spec, &config::runtime_root()?)?;
+            runner::run(agent, extra, &env);
+        }
+    }
     Ok(())
 }
 
-fn cmd_list(args: &[String]) -> Result<()> {
-    let filter = cli::parse_list_args(args)?;
-    let db = db::Db::open_default()?;
-    let default_profile = db.default_profile();
-    let rows = match &filter {
-        Some(p) => db.list_configs_for_profile(p)?,
-        None => db.list_configs()?,
-    };
-    if rows.is_empty() {
-        match filter {
-            Some(p) => println!("No configurations for profile '{p}'. Run `ostad setup` to create one."),
-            None => println!("No configurations yet. Run `ostad setup` to create one."),
-        }
+fn cmd_list() -> Result<()> {
+    let config = config::load()?;
+    if config.providers.is_empty() {
+        println!("No providers yet. Run `ostad setup` to add one.");
         return Ok(());
     }
-    print_table(&rows, &default_profile);
+    let header = ["NAME", "BASE URL", "API KEY"];
+    let rows: Vec<Vec<String>> = config
+        .providers
+        .iter()
+        .map(|p| vec![p.name.clone(), p.base_url.clone(), mask_api_key(&p.api_key)])
+        .collect();
+    print_table(&header, &rows);
     Ok(())
 }
 
-fn print_table(rows: &[db::ConfigRow], default_profile: &str) {
-    let header = ["PROFILE", "SCOPE", "BASE URL", "MODEL", "API KEY"];
-    let body: Vec<Vec<String>> = rows
-        .iter()
-        .map(|r| {
-            let profile = if r.profile == default_profile {
-                format!("* {}", r.profile)
-            } else {
-                r.profile.clone()
-            };
-            vec![
-                profile,
-                r.scope.clone(),
-                r.base_url.clone(),
-                r.model_name.clone(),
-                mask_api_key(&r.api_key),
-            ]
-        })
-        .collect();
+fn cmd_remove(name: &str) -> Result<()> {
+    let mut config = config::load()?;
+    if !config.remove(name) {
+        bail!("no provider named '{name}'");
+    }
+    config::save(&config)?;
+    println!("Removed provider '{name}'.");
+    Ok(())
+}
 
+fn print_table(header: &[&str], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = header.iter().map(|h| h.chars().count()).collect();
-    for row in &body {
+    for row in rows {
         for (i, cell) in row.iter().enumerate() {
             widths[i] = widths[i].max(cell.chars().count());
         }
@@ -139,7 +128,7 @@ fn print_table(rows: &[db::ConfigRow], default_profile: &str) {
     };
     let header_cells: Vec<String> = header.iter().map(|h| h.to_string()).collect();
     println!("{}", fmt(&header_cells));
-    for row in &body {
+    for row in rows {
         println!("{}", fmt(row));
     }
 }
