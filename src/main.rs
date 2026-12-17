@@ -64,7 +64,14 @@ fn cmd_call(pairs: &[String], extra: &[String]) -> Result<()> {
         None => db.default_profile(),
     };
     let cfg = db.resolve(&profile, &shagred)?;
-    let env = shagred::prepare(&shagred, &cfg, &db::runtime_root()?)?;
+    let spec = shagred::LaunchSpec {
+        provider_name: cfg.profile.clone(),
+        base_url: cfg.base_url,
+        api_key: cfg.api_key,
+        model: cfg.model_name,
+        context_window: cfg.context_window,
+    };
+    let env = shagred::prepare(&shagred, &spec, &db::runtime_root()?)?;
     runner::run(&shagred, extra, &env)
 }
 

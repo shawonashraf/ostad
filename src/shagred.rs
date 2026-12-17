@@ -5,8 +5,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
-use crate::db::ConfigRow;
-
 /// Shagreds ostad knows how to launch.
 pub const KNOWN_SHAGREDS: [&str; 3] = ["claude", "codex", "vibe"];
 
@@ -47,17 +45,27 @@ impl EnvSpec {
     }
 }
 
-/// Build the launch environment for `shagred` from a resolved config row.
+/// Everything a launch needs, resolved from a provider and a model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub provider_name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub context_window: Option<i64>,
+}
+
+/// Build the launch environment for `shagred` from a launch spec.
 ///
 /// claude only needs env vars. codex and vibe additionally get a
-/// profile-isolated runtime directory under `runtime_root` holding their
+/// provider-isolated runtime directory under `runtime_root` holding their
 /// config.toml, and CODEX_HOME / VIBE_HOME pointing at it.
-pub fn prepare(shagred: &str, cfg: &ConfigRow, runtime_root: &Path) -> Result<EnvSpec> {
+pub fn prepare(shagred: &str, spec: &LaunchSpec, runtime_root: &Path) -> Result<EnvSpec> {
     let mut env = EnvSpec::new();
     match shagred {
-        "claude" => claude_env(&mut env, cfg),
-        "codex" => codex_prepare(&mut env, cfg, runtime_root)?,
-        "vibe" => vibe_prepare(&mut env, cfg, runtime_root)?,
+        "claude" => claude_env(&mut env, spec),
+        "codex" => codex_prepare(&mut env, spec, runtime_root)?,
+        "vibe" => vibe_prepare(&mut env, spec, runtime_root)?,
         other => bail!(
             "unknown shagred '{other}'; ostad knows: {}",
             KNOWN_SHAGREDS.join(", ")
@@ -66,12 +74,12 @@ pub fn prepare(shagred: &str, cfg: &ConfigRow, runtime_root: &Path) -> Result<En
     Ok(env)
 }
 
-fn claude_env(env: &mut EnvSpec, cfg: &ConfigRow) {
-    env.set("ANTHROPIC_BASE_URL", anthropic_base_url(&cfg.base_url));
-    env.set("ANTHROPIC_AUTH_TOKEN", &cfg.api_key);
-    env.set("ANTHROPIC_DEFAULT_OPUS_MODEL", &cfg.model_name);
-    env.set("ANTHROPIC_DEFAULT_SONNET_MODEL", &cfg.model_name);
-    env.set("ANTHROPIC_DEFAULT_HAIKU_MODEL", &cfg.model_name);
+fn claude_env(env: &mut EnvSpec, spec: &LaunchSpec) {
+    env.set("ANTHROPIC_BASE_URL", anthropic_base_url(&spec.base_url));
+    env.set("ANTHROPIC_AUTH_TOKEN", &spec.api_key);
+    env.set("ANTHROPIC_DEFAULT_OPUS_MODEL", &spec.model);
+    env.set("ANTHROPIC_DEFAULT_SONNET_MODEL", &spec.model);
+    env.set("ANTHROPIC_DEFAULT_HAIKU_MODEL", &spec.model);
     env.set("API_TIMEOUT_MS", "3000000");
     env.set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
     // A stale ANTHROPIC_API_KEY is sent by claude as an extra x-api-key
@@ -90,19 +98,19 @@ fn anthropic_base_url(base_url: &str) -> &str {
     trimmed.strip_suffix("/v1").unwrap_or(trimmed)
 }
 
-fn codex_prepare(env: &mut EnvSpec, cfg: &ConfigRow, runtime_root: &Path) -> Result<()> {
-    let home = runtime_root.join(&cfg.profile).join("codex");
-    write_runtime_config(&home, &codex_config_toml(cfg))?;
-    env.set("OPENAI_API_KEY", &cfg.api_key);
-    env.set("OPENAI_BASE_URL", &cfg.base_url);
+fn codex_prepare(env: &mut EnvSpec, spec: &LaunchSpec, runtime_root: &Path) -> Result<()> {
+    let home = runtime_root.join(&spec.provider_name).join("codex");
+    write_runtime_config(&home, &codex_config_toml(spec))?;
+    env.set("OPENAI_API_KEY", &spec.api_key);
+    env.set("OPENAI_BASE_URL", &spec.base_url);
     env.set("CODEX_HOME", home.display().to_string());
     Ok(())
 }
 
-fn vibe_prepare(env: &mut EnvSpec, cfg: &ConfigRow, runtime_root: &Path) -> Result<()> {
-    let home = runtime_root.join(&cfg.profile).join("vibe");
-    write_runtime_config(&home, &vibe_config_toml(cfg))?;
-    env.set("OSTAD_VIBE_API_KEY", &cfg.api_key);
+fn vibe_prepare(env: &mut EnvSpec, spec: &LaunchSpec, runtime_root: &Path) -> Result<()> {
+    let home = runtime_root.join(&spec.provider_name).join("vibe");
+    write_runtime_config(&home, &vibe_config_toml(spec))?;
+    env.set("OSTAD_VIBE_API_KEY", &spec.api_key);
     env.set("VIBE_HOME", home.display().to_string());
     Ok(())
 }
@@ -117,24 +125,24 @@ fn write_runtime_config(dir: &Path, contents: &str) -> Result<()> {
 }
 
 /// codex v0.119+ reads providers from $CODEX_HOME/config.toml.
-fn codex_config_toml(cfg: &ConfigRow) -> String {
+fn codex_config_toml(spec: &LaunchSpec) -> String {
     let mut doc = toml::Table::new();
     doc.insert(
         "model".into(),
-        toml::Value::String(cfg.model_name.clone()),
+        toml::Value::String(spec.model.clone()),
     );
     doc.insert(
         "model_provider".into(),
         toml::Value::String("ostad".into()),
     );
-    if let Some(window) = cfg.context_window {
+    if let Some(window) = spec.context_window {
         doc.insert("model_context_window".into(), toml::Value::Integer(window));
     }
     let mut provider = toml::Table::new();
     provider.insert("name".into(), toml::Value::String("Ostad".into()));
     provider.insert(
         "base_url".into(),
-        toml::Value::String(cfg.base_url.clone()),
+        toml::Value::String(spec.base_url.clone()),
     );
     provider.insert(
         "wire_api".into(),
@@ -151,16 +159,16 @@ fn codex_config_toml(cfg: &ConfigRow) -> String {
 }
 
 /// vibe reads custom providers and the active model from $VIBE_HOME/config.toml.
-fn vibe_config_toml(cfg: &ConfigRow) -> String {
+fn vibe_config_toml(spec: &LaunchSpec) -> String {
     let mut doc = toml::Table::new();
     doc.insert(
         "active_model".into(),
-        toml::Value::String(cfg.model_name.clone()),
+        toml::Value::String(spec.model.clone()),
     );
     let mut provider = toml::Table::new();
     provider.insert(
         "api_base".into(),
-        toml::Value::String(cfg.base_url.clone()),
+        toml::Value::String(spec.base_url.clone()),
     );
     provider.insert(
         "api_key_env_var".into(),
@@ -177,20 +185,19 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    fn cfg(profile: &str, scope: &str) -> ConfigRow {
-        ConfigRow {
-            profile: profile.into(),
-            scope: scope.into(),
+    fn spec(provider_name: &str) -> LaunchSpec {
+        LaunchSpec {
+            provider_name: provider_name.into(),
             base_url: "http://localhost:2023/litellm".into(),
             api_key: "sk-…4321".into(),
-            model_name: "Qwen4-35B-A3B-oQ8e-mtp".into(),
+            model: "Qwen4-35B-A3B-oQ8e-mtp".into(),
             context_window: None,
         }
     }
 
     #[test]
     fn claude_env_has_all_seven_variables() {
-        let env = prepare("claude", &cfg("local", "claude"), Path::new("/tmp/unused")).unwrap();
+        let env = prepare("claude", &spec("local"), Path::new("/tmp/unused")).unwrap();
         let expected = [
             ("ANTHROPIC_BASE_URL", "http://localhost:2023/litellm"),
             ("ANTHROPIC_AUTH_TOKEN", "sk-…4321"),
@@ -208,13 +215,13 @@ mod tests {
 
     #[test]
     fn claude_strips_hijacking_inherited_variables() {
-        let env = prepare("claude", &cfg("local", "claude"), Path::new("/tmp/unused")).unwrap();
+        let env = prepare("claude", &spec("local"), Path::new("/tmp/unused")).unwrap();
         assert_eq!(env.removes, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"]);
     }
 
     #[test]
     fn claude_base_url_strips_trailing_v1() {
-        let mut row = cfg("local", "claude");
+        let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1".into();
         let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
         assert_eq!(
@@ -225,7 +232,7 @@ mod tests {
 
     #[test]
     fn claude_base_url_strips_trailing_slash_and_v1() {
-        let mut row = cfg("local", "claude");
+        let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1/".into();
         let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
         assert_eq!(
@@ -236,7 +243,7 @@ mod tests {
 
     #[test]
     fn claude_base_url_without_v1_is_unchanged() {
-        let mut row = cfg("local", "claude");
+        let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1beta".into();
         let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
         assert_eq!(
@@ -248,7 +255,7 @@ mod tests {
     #[test]
     fn codex_base_url_keeps_trailing_v1() {
         let tmp = TempDir::new().unwrap();
-        let mut row = cfg("local", "codex");
+        let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1".into();
         let env = prepare("codex", &row, tmp.path()).unwrap();
         assert_eq!(
@@ -258,10 +265,10 @@ mod tests {
     }
 
     #[test]
-    fn codex_writes_profile_isolated_config_and_sets_codex_home() {
+    fn codex_writes_provider_isolated_config_and_sets_codex_home() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let env = prepare("codex", &cfg("local", "codex"), root).unwrap();
+        let env = prepare("codex", &spec("local"), root).unwrap();
 
         let home = root.join("local").join("codex");
         assert_eq!(env.get("CODEX_HOME"), Some(home.to_str().unwrap()));
@@ -291,7 +298,7 @@ mod tests {
     #[test]
     fn codex_config_includes_context_window_when_set() {
         let tmp = TempDir::new().unwrap();
-        let mut row = cfg("local", "codex");
+        let mut row = spec("local");
         row.context_window = Some(1048576);
         prepare("codex", &row, tmp.path()).unwrap();
         let contents =
@@ -304,7 +311,7 @@ mod tests {
     #[test]
     fn codex_config_omits_context_window_when_unset() {
         let tmp = TempDir::new().unwrap();
-        prepare("codex", &cfg("local", "codex"), tmp.path()).unwrap();
+        prepare("codex", &spec("local"), tmp.path()).unwrap();
         let contents =
             std::fs::read_to_string(tmp.path().join("local").join("codex").join("config.toml"))
                 .unwrap();
@@ -313,10 +320,10 @@ mod tests {
     }
 
     #[test]
-    fn vibe_writes_profile_isolated_config_and_sets_vibe_home() {
+    fn vibe_writes_provider_isolated_config_and_sets_vibe_home() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let env = prepare("vibe", &cfg("local", "vibe"), root).unwrap();
+        let env = prepare("vibe", &spec("local"), root).unwrap();
 
         let home = root.join("local").join("vibe");
         assert_eq!(env.get("VIBE_HOME"), Some(home.to_str().unwrap()));
@@ -340,11 +347,11 @@ mod tests {
     }
 
     #[test]
-    fn profiles_do_not_collide() {
+    fn providers_do_not_collide() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        prepare("codex", &cfg("local", "codex"), root).unwrap();
-        prepare("codex", &cfg("cloud", "codex"), root).unwrap();
+        prepare("codex", &spec("local"), root).unwrap();
+        prepare("codex", &spec("cloud"), root).unwrap();
         assert!(root.join("local").join("codex").join("config.toml").exists());
         assert!(root.join("cloud").join("codex").join("config.toml").exists());
         let local: toml::Table = toml::from_str(
@@ -363,7 +370,7 @@ mod tests {
 
     #[test]
     fn unknown_shagred_is_rejected() {
-        let err = prepare("gemini", &cfg("local", "gemini"), Path::new("/tmp/unused")).unwrap_err();
+        let err = prepare("gemini", &spec("local"), Path::new("/tmp/unused")).unwrap_err();
         assert!(err.to_string().contains("gemini"));
     }
 }
