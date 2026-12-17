@@ -18,6 +18,9 @@ pub fn is_known(shagred: &str) -> bool {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct EnvSpec {
     pub vars: Vec<(String, String)>,
+    /// Inherited variables to drop before spawning, so stale values in the
+    /// caller's shell cannot hijack ostad's resolved configuration.
+    pub removes: Vec<String>,
 }
 
 impl EnvSpec {
@@ -27,6 +30,10 @@ impl EnvSpec {
 
     pub fn set(&mut self, key: &str, value: impl Into<String>) {
         self.vars.push((key.to_string(), value.into()));
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.removes.push(key.to_string());
     }
 
     /// Look up a variable (last write wins, like a real environment).
@@ -60,13 +67,27 @@ pub fn prepare(shagred: &str, cfg: &ConfigRow, runtime_root: &Path) -> Result<En
 }
 
 fn claude_env(env: &mut EnvSpec, cfg: &ConfigRow) {
-    env.set("ANTHROPIC_BASE_URL", &cfg.base_url);
+    env.set("ANTHROPIC_BASE_URL", anthropic_base_url(&cfg.base_url));
     env.set("ANTHROPIC_AUTH_TOKEN", &cfg.api_key);
     env.set("ANTHROPIC_DEFAULT_OPUS_MODEL", &cfg.model_name);
     env.set("ANTHROPIC_DEFAULT_SONNET_MODEL", &cfg.model_name);
     env.set("ANTHROPIC_DEFAULT_HAIKU_MODEL", &cfg.model_name);
     env.set("API_TIMEOUT_MS", "3000000");
     env.set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+    // A stale ANTHROPIC_API_KEY is sent by claude as an extra x-api-key
+    // header alongside ostad's bearer token, and a stale ANTHROPIC_MODEL
+    // overrides the model ostad resolved; both must not leak in.
+    env.remove("ANTHROPIC_API_KEY");
+    env.remove("ANTHROPIC_MODEL");
+}
+
+/// Claude Code appends `/v1/messages` to `ANTHROPIC_BASE_URL` itself, while
+/// codex appends `/responses` to the base URL it is given. A stored URL that
+/// already ends in `/v1` (the shape codex wants) would therefore make claude
+/// request `/v1/v1/messages`, so strip a single trailing `/v1` for claude.
+fn anthropic_base_url(base_url: &str) -> &str {
+    let trimmed = base_url.trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed)
 }
 
 fn codex_prepare(env: &mut EnvSpec, cfg: &ConfigRow, runtime_root: &Path) -> Result<()> {
@@ -183,6 +204,57 @@ mod tests {
         for (key, value) in expected {
             assert_eq!(env.get(key), Some(value), "missing or wrong {key}");
         }
+    }
+
+    #[test]
+    fn claude_strips_hijacking_inherited_variables() {
+        let env = prepare("claude", &cfg("local", "claude"), Path::new("/tmp/unused")).unwrap();
+        assert_eq!(env.removes, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"]);
+    }
+
+    #[test]
+    fn claude_base_url_strips_trailing_v1() {
+        let mut row = cfg("local", "claude");
+        row.base_url = "http://localhost:2023/litellm/v1".into();
+        let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL"),
+            Some("http://localhost:2023/litellm")
+        );
+    }
+
+    #[test]
+    fn claude_base_url_strips_trailing_slash_and_v1() {
+        let mut row = cfg("local", "claude");
+        row.base_url = "http://localhost:2023/litellm/v1/".into();
+        let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL"),
+            Some("http://localhost:2023/litellm")
+        );
+    }
+
+    #[test]
+    fn claude_base_url_without_v1_is_unchanged() {
+        let mut row = cfg("local", "claude");
+        row.base_url = "http://localhost:2023/litellm/v1beta".into();
+        let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
+        assert_eq!(
+            env.get("ANTHROPIC_BASE_URL"),
+            Some("http://localhost:2023/litellm/v1beta")
+        );
+    }
+
+    #[test]
+    fn codex_base_url_keeps_trailing_v1() {
+        let tmp = TempDir::new().unwrap();
+        let mut row = cfg("local", "codex");
+        row.base_url = "http://localhost:2023/litellm/v1".into();
+        let env = prepare("codex", &row, tmp.path()).unwrap();
+        assert_eq!(
+            env.get("OPENAI_BASE_URL"),
+            Some("http://localhost:2023/litellm/v1")
+        );
     }
 
     #[test]

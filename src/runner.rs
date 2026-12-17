@@ -15,6 +15,9 @@ pub fn run(shagred: &str, extra: &[String], env: &EnvSpec) -> ! {
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit())
         .envs(env.vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    for key in &env.removes {
+        cmd.env_remove(key);
+    }
 
     let status = match cmd.status() {
         Ok(status) => status,

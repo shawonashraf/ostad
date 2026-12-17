@@ -477,7 +477,7 @@ fn render_list(frame: &mut ratatui::Frame<'_>, area: Rect, items: &[String], sel
     )
     .highlight_symbol("> ")
     .highlight_style(Style::new().fg(Color::Cyan).bold());
-    frame.render_widget(list, area);
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
@@ -619,4 +619,30 @@ fn install_panic_hook() {
         teardown_terminal();
         default_hook(info);
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn row_text(buf: &ratatui::buffer::Buffer, y: u16, width: u16) -> String {
+        (0..width)
+            .map(|x| buf[(x, y)].symbol().to_string())
+            .collect::<String>()
+            .trim_end()
+            .to_string()
+    }
+
+    #[test]
+    fn list_marks_the_selected_item() {
+        let items = vec!["alpha".to_string(), "beta".to_string()];
+        let mut terminal = Terminal::new(TestBackend::new(30, 4)).unwrap();
+        terminal
+            .draw(|frame| render_list(frame, frame.area(), &items, 1))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        assert_eq!(row_text(&buf, 0, 30), "  alpha");
+        assert_eq!(row_text(&buf, 1, 30), "> beta");
+    }
 }

@@ -1,106 +1,71 @@
 # ostad
 
-A small CLI that launches coding agents with per-profile model configurations.
-
-**Ostad** (the leader) is the director: it resolves which model endpoint,
-API key, and model name to use, prepares the environment the agent needs,
-and spawns it. A **shagred** (the apprentice) is the underlying coding agent
-CLI — `claude`, `codex`, or `vibe`.
-
-One machine, several model endpoints (a local MLX box, a cloud LiteLLM
-proxy, ...). Instead of hand-editing each agent's config or exporting a wall
-of environment variables, keep named profiles in a small SQLite database and
-let ostad do the wiring.
+CLI that launches coding agents (`claude`, `codex`, `vibe`) with per-profile model configs stored in SQLite.
 
 ## Build
 
 ```sh
-cargo build --release
-# binary lands in target/release/ostad — put it on your PATH
+cargo build --release   # Rust 2024 edition
 ```
 
-Requires a recent stable Rust toolchain (2024 edition).
-
-## Usage
+## Commands
 
 ### `ostad setup`
 
-Interactive wizard (ratatui). Pick or create a profile, pick a scope
-(`global`, `claude`, `codex`, `vibe`, or a custom name), then enter base URL,
-API key (typed input is masked), model name, and optionally a context window
-in tokens. Existing values are pre-filled when you edit a configuration that
-already exists.
-
-Keys: `Up`/`Down` move, `Enter`/`Tab` advance, `Shift+Tab` goes back,
-`Esc`/`Ctrl+C` cancels without saving.
+ratatui wizard: profile, scope (`global` / `claude` / `codex` / `vibe` / custom), base URL, API key (masked input), model name, optional context window. Existing configs are pre-filled. Keys: up/down, Enter/Tab next, Shift+Tab back, Esc/Ctrl+C cancel.
 
 ### `ostad call`
 
 ```sh
-ostad call shagred=claude                # default profile, interactive
+ostad call shagred=claude
 ostad call shagred=claude profile=local
-ostad call shagred=codex profile=local   # runs codex interactively
+ostad call shagred=codex -- --continue
 ```
 
-ostad just spawns the agent. stdin/stdout/stderr are inherited, so
-interactive agents behave normally, and the agent's exit code is
-propagated. If the agent binary is missing from `$PATH`, ostad says so and
-exits 127.
+- Spawns the agent with inherited stdio, propagates its exit code.
+- Exits 127 if the agent binary is not on `$PATH`.
+- Args after `--` are forwarded to the agent.
+- Config resolution: exact `(profile, shagred)` row, fallback `(profile, global)`.
 
-Any arguments after `--` are forwarded verbatim to the agent, e.g.
-`ostad call shagred=claude -- --continue`.
+### `ostad default <profile>`
 
-Config resolution picks the exact `(profile, shagred)` row first, then falls
-back to `(profile, global)`.
+Sets the default profile. Refuses profiles with no configs.
 
-### `ostad default`
+### `ostad list [profile=<name>]`
 
-```sh
-ostad default local    # make 'local' the default profile
-```
+Table with masked keys (`sk-...xxxx`, `****` if shorter than 8 chars). Default profile marked `*`.
 
-Refuses profiles that have no configurations yet.
+## Storage
 
-### `ostad list`
+- DB: `$HOME/.config/ostad/ostad.db` (respects `XDG_CONFIG_HOME`).
+- Runtime: `$HOME/.config/ostad/runtime/<profile>/<shagred>/config.toml` for codex and vibe.
+- API keys: plaintext in the DB, displayed masked only.
 
-```sh
-ostad list                 # everything
-ostad list profile=local   # one profile
-```
+## Launch details per shagred
 
-Aligned table with masked API keys (`sk-...xxxx`, or `****` for short keys).
-The default profile is marked with `*`.
+**claude** — env vars only:
+`ANTHROPIC_BASE_URL`, `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_DEFAULT_{OPUS,SONNET,HAIKU}_MODEL`,
+`API_TIMEOUT_MS`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`.
 
-## Where things live
+- claude appends `/v1/messages` to the base URL, codex appends `/responses`, so a
+  trailing `/v1` in the stored URL is stripped for claude.
+- `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL` are removed from the environment before
+  spawn so shell values can't override ostad's.
 
-- Database: `$HOME/.config/ostad/ostad.db` (respects `XDG_CONFIG_HOME`).
-- Runtime files: `$HOME/.config/ostad/runtime/<profile>/<shagred>/`.
-  codex and vibe get an isolated `config.toml` there, pointed at by
-  `CODEX_HOME` / `VIBE_HOME`, so your agents' own home directories stay
-  untouched.
+**codex** — writes `config.toml` (`model`, `model_provider`, `model_providers.ostad`
+with `wire_api = "responses"`, optional `model_context_window`) into a per-profile
+`CODEX_HOME`; sets `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_HOME`. Needed because
+codex v0.119+ ignores `OPENAI_BASE_URL`.
 
-API keys are stored in plaintext in the SQLite database (file permissions
-apply) and are only ever displayed masked.
+**vibe** — writes `config.toml` (`active_model`, `providers.ostad`) into a per-profile
+`VIBE_HOME`; sets `OSTAD_VIBE_API_KEY`, `VIBE_HOME`.
 
-## How each shagred is launched
+## Known cosmetic warnings
 
-- **claude** — pure environment injection: `ANTHROPIC_BASE_URL`,
-  `ANTHROPIC_AUTH_TOKEN`, the three `ANTHROPIC_DEFAULT_*_MODEL` overrides,
-  `API_TIMEOUT_MS`, and `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`.
-- **codex** — writes `config.toml` (model, provider, optional
-  `model_context_window`) into a per-profile `CODEX_HOME`. Needed because
-  codex v0.119+ ignores `OPENAI_BASE_URL` and reads providers from its
-  config file.
-- **vibe** — writes `config.toml` (custom provider + active model) into a
-  per-profile `VIBE_HOME`.
-
-### A note on the codex "Model metadata not found" warning
-
-codex has no built-in metadata for custom model names and prints a warning
-while using fallback limits. Setting a context window in `ostad setup` makes
-ostad emit `model_context_window`, which codex honors — the warning is then
-cosmetic. Fully silencing it would require a codex model-catalog file with
-per-model base instructions, which ostad deliberately does not guess.
+- codex: `Model metadata not found` for custom model names. Setting a context window
+  makes ostad emit `model_context_window`, which codex honors. Full silence would
+  require a per-model catalog file.
+- claude: `[claude-code:unrecognized_model]` for custom model names.
 
 ## Development
 
