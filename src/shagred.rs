@@ -106,6 +106,9 @@ fn codex_config_toml(cfg: &ConfigRow) -> String {
         "model_provider".into(),
         toml::Value::String("ostad".into()),
     );
+    if let Some(window) = cfg.context_window {
+        doc.insert("model_context_window".into(), toml::Value::Integer(window));
+    }
     let mut provider = toml::Table::new();
     provider.insert("name".into(), toml::Value::String("Ostad".into()));
     provider.insert(
@@ -160,6 +163,7 @@ mod tests {
             base_url: "http://localhost:2023/litellm".into(),
             api_key: "sk-…4321".into(),
             model_name: "Qwen4-35B-A3B-oQ8e-mtp".into(),
+            context_window: None,
         }
     }
 
@@ -210,6 +214,30 @@ mod tests {
         );
         assert_eq!(provider["wire_api"].as_str().unwrap(), "responses");
         assert_eq!(provider["env_key"].as_str().unwrap(), "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn codex_config_includes_context_window_when_set() {
+        let tmp = TempDir::new().unwrap();
+        let mut row = cfg("local", "codex");
+        row.context_window = Some(1048576);
+        prepare("codex", &row, tmp.path()).unwrap();
+        let contents =
+            std::fs::read_to_string(tmp.path().join("local").join("codex").join("config.toml"))
+                .unwrap();
+        let doc: toml::Table = toml::from_str(&contents).unwrap();
+        assert_eq!(doc["model_context_window"].as_integer(), Some(1048576));
+    }
+
+    #[test]
+    fn codex_config_omits_context_window_when_unset() {
+        let tmp = TempDir::new().unwrap();
+        prepare("codex", &cfg("local", "codex"), tmp.path()).unwrap();
+        let contents =
+            std::fs::read_to_string(tmp.path().join("local").join("codex").join("config.toml"))
+                .unwrap();
+        let doc: toml::Table = toml::from_str(&contents).unwrap();
+        assert!(doc.get("model_context_window").is_none());
     }
 
     #[test]

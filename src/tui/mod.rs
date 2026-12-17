@@ -41,6 +41,7 @@ enum Step {
     BaseUrl,
     ApiKey,
     ModelName,
+    ContextWindow,
     Review,
 }
 
@@ -53,7 +54,8 @@ impl Step {
             Step::BaseUrl => (3, "Base URL"),
             Step::ApiKey => (4, "API key"),
             Step::ModelName => (5, "Model name"),
-            Step::Review => (6, "Review & save"),
+            Step::ContextWindow => (6, "Context window"),
+            Step::Review => (7, "Review & save"),
         }
     }
 }
@@ -66,6 +68,7 @@ enum TextStep {
     BaseUrl,
     ApiKey,
     ModelName,
+    ContextWindow,
 }
 
 struct Wizard {
@@ -83,6 +86,7 @@ struct Wizard {
     base_url: String,
     api_key: String,
     model_name: String,
+    context_window: Option<i64>,
     /// True when (profile, scope) already existed and is being edited.
     editing: bool,
     /// Validation message for the current step, cleared on every key.
@@ -109,6 +113,7 @@ impl Wizard {
             base_url: String::new(),
             api_key: String::new(),
             model_name: String::new(),
+            context_window: None,
             editing: false,
             error: None,
         }
@@ -158,6 +163,7 @@ fn handle_key(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
         Step::BaseUrl => text_step_keys(w, key, TextStep::BaseUrl),
         Step::ApiKey => text_step_keys(w, key, TextStep::ApiKey),
         Step::ModelName => text_step_keys(w, key, TextStep::ModelName),
+        Step::ContextWindow => text_step_keys(w, key, TextStep::ContextWindow),
         Step::Review => review_keys(w, key),
     }
 }
@@ -252,6 +258,7 @@ fn review_keys(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
                 &w.base_url,
                 &w.api_key,
                 &w.model_name,
+                w.context_window,
             ) {
                 Ok(()) => Some(Outcome::Saved {
                     profile: w.profile.clone(),
@@ -272,21 +279,47 @@ fn review_keys(w: &mut Wizard, key: KeyEvent) -> Option<Outcome> {
     }
 }
 
-/// Validate and store the current text buffer, returning false if empty.
+/// Validate and store the current text buffer, returning false if invalid.
 fn commit_text(w: &mut Wizard, which: TextStep) -> bool {
     let value = w.input.trim().to_string();
-    if value.is_empty() {
-        w.error = Some("This field is required — type something first.".to_string());
-        return false;
-    }
     match which {
-        TextStep::Profile => w.profile = value,
-        TextStep::Scope => w.scope = value,
-        TextStep::BaseUrl => w.base_url = value,
-        TextStep::ApiKey => w.api_key = value,
-        TextStep::ModelName => w.model_name = value,
+        TextStep::ContextWindow => {
+            // Optional field: empty means "leave it unset".
+            if value.is_empty() {
+                w.context_window = None;
+                true
+            } else {
+                match value.parse::<i64>() {
+                    Ok(n) if n > 0 => {
+                        w.context_window = Some(n);
+                        true
+                    }
+                    _ => {
+                        w.error = Some(
+                            "Context window must be a positive whole number of tokens, or empty to skip."
+                                .to_string(),
+                        );
+                        false
+                    }
+                }
+            }
+        }
+        _ => {
+            if value.is_empty() {
+                w.error = Some("This field is required — type something first.".to_string());
+                return false;
+            }
+            match which {
+                TextStep::Profile => w.profile = value,
+                TextStep::Scope => w.scope = value,
+                TextStep::BaseUrl => w.base_url = value,
+                TextStep::ApiKey => w.api_key = value,
+                TextStep::ModelName => w.model_name = value,
+                TextStep::ContextWindow => {}
+            }
+            true
+        }
     }
-    true
 }
 
 fn advance_from(w: &mut Wizard, which: TextStep) {
@@ -301,7 +334,18 @@ fn advance_from(w: &mut Wizard, which: TextStep) {
             w.step = Step::ModelName;
             w.input = w.model_name.clone();
         }
-        TextStep::ModelName => w.step = Step::Review,
+        TextStep::ModelName => {
+            w.step = Step::ContextWindow;
+            w.input = context_window_input(w.context_window);
+        }
+        TextStep::ContextWindow => w.step = Step::Review,
+    }
+}
+
+fn context_window_input(window: Option<i64>) -> String {
+    match window {
+        Some(n) => n.to_string(),
+        None => String::new(),
     }
 }
 
@@ -313,6 +357,7 @@ fn enter_base_url(w: &mut Wizard) {
         w.base_url = existing.base_url;
         w.api_key = existing.api_key;
         w.model_name = existing.model_name;
+        w.context_window = existing.context_window;
         w.editing = true;
     }
     w.step = Step::BaseUrl;
@@ -340,7 +385,8 @@ fn go_back(w: &mut Wizard) {
         Step::BaseUrl => Step::ScopeList,
         Step::ApiKey => Step::BaseUrl,
         Step::ModelName => Step::ApiKey,
-        Step::Review => Step::ModelName,
+        Step::ContextWindow => Step::ModelName,
+        Step::Review => Step::ContextWindow,
     };
     // Re-seed the input buffer for text steps.
     match w.step {
@@ -355,6 +401,7 @@ fn go_back(w: &mut Wizard) {
         Step::BaseUrl => w.input = w.base_url.clone(),
         Step::ApiKey => w.input = w.api_key.clone(),
         Step::ModelName => w.input = w.model_name.clone(),
+        Step::ContextWindow => w.input = context_window_input(w.context_window),
         _ => {}
     }
 }
@@ -378,7 +425,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, w: &mut Wizard) {
     let (num, label) = w.step.progress();
     let block = Block::new()
         .borders(Borders::ALL)
-        .title(format!(" ostad setup · Step {num}/6 · {label} "));
+        .title(format!(" ostad setup · Step {num}/7 · {label} "));
     let inner = block.inner(block_area);
     frame.render_widget(block, block_area);
 
@@ -409,9 +456,12 @@ fn draw_content(frame: &mut ratatui::Frame<'_>, area: Rect, w: &mut Wizard) {
             let idx = w.scope_idx;
             render_list(frame, area, &items, idx);
         }
-        Step::ProfileNew | Step::ScopeCustom | Step::BaseUrl | Step::ApiKey | Step::ModelName => {
-            render_text_input(frame, area, w)
-        }
+        Step::ProfileNew
+        | Step::ScopeCustom
+        | Step::BaseUrl
+        | Step::ApiKey
+        | Step::ModelName
+        | Step::ContextWindow => render_text_input(frame, area, w),
         Step::Review => render_review(frame, area, w),
     }
 }
@@ -437,6 +487,7 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
         Step::BaseUrl => "Base URL",
         Step::ApiKey => "API key",
         Step::ModelName => "Model name",
+        Step::ContextWindow => "Context window (optional)",
         _ => return,
     };
     let masked = w.step == Step::ApiKey;
@@ -458,6 +509,7 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
         Step::ProfileNew => "Short name like 'default', 'local', 'cloud'.",
         Step::ScopeCustom => "Any scope name; 'global' covers every shagred in the profile.",
         Step::BaseUrl => "e.g. http://localhost:2023/litellm",
+        Step::ContextWindow => "Max context tokens, e.g. 1048576. Enter on empty to skip.",
         _ => "",
     };
     if !hint.is_empty() {
@@ -483,6 +535,13 @@ fn render_review(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
         Line::from(format!("Base URL: {}", w.base_url)),
         Line::from(format!("API key : {}", mask_api_key(&w.api_key))),
         Line::from(format!("Model   : {}", w.model_name)),
+        Line::from(format!(
+            "Context : {}",
+            match w.context_window {
+                Some(n) => format!("{n} tokens"),
+                None => "(agent default)".to_string(),
+            }
+        )),
         Line::from(""),
         Line::from(note),
         Line::from(""),
@@ -502,7 +561,7 @@ fn draw_status(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     } else if w.editing
         && matches!(
             w.step,
-            Step::BaseUrl | Step::ApiKey | Step::ModelName | Step::Review
+            Step::BaseUrl | Step::ApiKey | Step::ModelName | Step::ContextWindow | Step::Review
         )
     {
         Line::from(Span::styled(

@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS configs (
     base_url    TEXT NOT NULL,
     api_key     TEXT NOT NULL,
     model_name  TEXT NOT NULL,
+    context_window INTEGER,
     updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
     UNIQUE(profile, scope)
 );
@@ -40,6 +41,9 @@ pub struct ConfigRow {
     pub base_url: String,
     pub api_key: String,
     pub model_name: String,
+    /// Optional model context-window metadata (tokens), passed through to
+    /// agents that accept it (e.g. codex `model_context_window`).
+    pub context_window: Option<i64>,
 }
 
 /// Root ostad directory: $HOME/.config/ostad (or $XDG_CONFIG_HOME/ostad).
@@ -94,6 +98,23 @@ impl Db {
         self.conn
             .execute_batch(SCHEMA)
             .context("could not initialize the ostad database schema")?;
+        self.migrate()?;
+        Ok(())
+    }
+
+    /// Bring older databases up to date. `CREATE TABLE IF NOT EXISTS` never
+    /// adds columns to a table that already exists, so new columns need an
+    /// explicit `ALTER TABLE` here.
+    fn migrate(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(configs)")?;
+        let columns = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if !columns.iter().any(|c| c == "context_window") {
+            self.conn
+                .execute("ALTER TABLE configs ADD COLUMN context_window INTEGER", [])
+                .context("could not add the context_window column")?;
+        }
         Ok(())
     }
 
@@ -105,17 +126,19 @@ impl Db {
         base_url: &str,
         api_key: &str,
         model_name: &str,
+        context_window: Option<i64>,
     ) -> Result<()> {
         self.conn
             .execute(
-                "INSERT INTO configs (profile, scope, base_url, api_key, model_name)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO configs (profile, scope, base_url, api_key, model_name, context_window)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(profile, scope) DO UPDATE SET
-                    base_url   = excluded.base_url,
-                    api_key    = excluded.api_key,
-                    model_name = excluded.model_name,
-                    updated_at = datetime('now')",
-                params![profile, scope, base_url, api_key, model_name],
+                    base_url       = excluded.base_url,
+                    api_key        = excluded.api_key,
+                    model_name     = excluded.model_name,
+                    context_window = excluded.context_window,
+                    updated_at     = datetime('now')",
+                params![profile, scope, base_url, api_key, model_name, context_window],
             )
             .with_context(|| {
                 format!("could not save configuration for profile '{profile}' / scope '{scope}'")
@@ -126,7 +149,7 @@ impl Db {
     /// Fetch one (profile, scope) row, if it exists.
     pub fn get_config(&self, profile: &str, scope: &str) -> Result<Option<ConfigRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT profile, scope, base_url, api_key, model_name
+            "SELECT profile, scope, base_url, api_key, model_name, context_window
              FROM configs WHERE profile = ?1 AND scope = ?2",
         )?;
         let row = stmt
@@ -183,7 +206,7 @@ impl Db {
     /// All configurations, ordered by profile then scope.
     pub fn list_configs(&self) -> Result<Vec<ConfigRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT profile, scope, base_url, api_key, model_name
+            "SELECT profile, scope, base_url, api_key, model_name, context_window
              FROM configs ORDER BY profile, scope",
         )?;
         let rows = stmt
@@ -195,7 +218,7 @@ impl Db {
     /// Configurations for one profile, ordered by scope.
     pub fn list_configs_for_profile(&self, profile: &str) -> Result<Vec<ConfigRow>> {
         let mut stmt = self.conn.prepare(
-            "SELECT profile, scope, base_url, api_key, model_name
+            "SELECT profile, scope, base_url, api_key, model_name, context_window
              FROM configs WHERE profile = ?1 ORDER BY scope",
         )?;
         let rows = stmt
@@ -222,6 +245,7 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConfigRow> {
         base_url: row.get(2)?,
         api_key: row.get(3)?,
         model_name: row.get(4)?,
+        context_window: row.get(5)?,
     })
 }
 
@@ -232,13 +256,13 @@ mod tests {
     #[test]
     fn upsert_creates_then_updates() {
         let db = Db::open_in_memory().unwrap();
-        db.upsert_config("local", "claude", "http://a", "key1", "model-a")
+        db.upsert_config("local", "claude", "http://a", "key1", "model-a", None)
             .unwrap();
         let cfg = db.get_config("local", "claude").unwrap().unwrap();
         assert_eq!(cfg.base_url, "http://a");
         assert_eq!(cfg.model_name, "model-a");
 
-        db.upsert_config("local", "claude", "http://b", "key2", "model-b")
+        db.upsert_config("local", "claude", "http://b", "key2", "model-b", None)
             .unwrap();
         let cfg = db.get_config("local", "claude").unwrap().unwrap();
         assert_eq!(cfg.base_url, "http://b");
@@ -249,12 +273,38 @@ mod tests {
     }
 
     #[test]
+    fn context_window_round_trip() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_config("local", "codex", "http://a", "k", "m", None)
+            .unwrap();
+        assert_eq!(
+            db.get_config("local", "codex").unwrap().unwrap().context_window,
+            None
+        );
+        db.upsert_config("local", "codex", "http://a", "k", "m", Some(1048576))
+            .unwrap();
+        assert_eq!(
+            db.get_config("local", "codex").unwrap().unwrap().context_window,
+            Some(1048576)
+        );
+        // upsert overwrites, including clearing back to NULL
+        db.upsert_config("local", "codex", "http://a", "k", "m", None)
+            .unwrap();
+        assert_eq!(
+            db.get_config("local", "codex").unwrap().unwrap().context_window,
+            None
+        );
+    }
+
+    #[test]
     fn default_profile_switching() {
         let db = Db::open_in_memory().unwrap();
         // unset -> 'default'
         assert_eq!(db.default_profile(), FALLBACK_PROFILE);
-        db.upsert_config("local", "global", "http://a", "k", "m").unwrap();
-        db.upsert_config("cloud", "global", "http://b", "k", "m").unwrap();
+        db.upsert_config("local", "global", "http://a", "k", "m", None)
+            .unwrap();
+        db.upsert_config("cloud", "global", "http://b", "k", "m", None)
+            .unwrap();
         db.set_default_profile("local").unwrap();
         assert_eq!(db.default_profile(), "local");
         db.set_default_profile("cloud").unwrap();
@@ -273,9 +323,9 @@ mod tests {
     #[test]
     fn resolution_prefers_shagred_over_global() {
         let db = Db::open_in_memory().unwrap();
-        db.upsert_config("local", "global", "http://global", "gk", "gmodel")
+        db.upsert_config("local", "global", "http://global", "gk", "gmodel", None)
             .unwrap();
-        db.upsert_config("local", "claude", "http://claude", "ck", "cmodel")
+        db.upsert_config("local", "claude", "http://claude", "ck", "cmodel", None)
             .unwrap();
         let cfg = db.resolve("local", "claude").unwrap();
         assert_eq!(cfg.scope, "claude");
@@ -289,7 +339,8 @@ mod tests {
     #[test]
     fn resolution_error_when_nothing_matches() {
         let db = Db::open_in_memory().unwrap();
-        db.upsert_config("cloud", "global", "http://x", "k", "m").unwrap();
+        db.upsert_config("cloud", "global", "http://x", "k", "m", None)
+            .unwrap();
         let err = db.resolve("local", "claude").unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("local"), "{msg}");
@@ -299,7 +350,8 @@ mod tests {
     #[test]
     fn resolve_global_scope_directly() {
         let db = Db::open_in_memory().unwrap();
-        db.upsert_config("local", "global", "http://x", "k", "m").unwrap();
+        db.upsert_config("local", "global", "http://x", "k", "m", None)
+            .unwrap();
         let cfg = db.resolve("local", "global").unwrap();
         assert_eq!(cfg.scope, "global");
     }
@@ -307,12 +359,51 @@ mod tests {
     #[test]
     fn profiles_lists_distinct_sorted() {
         let db = Db::open_in_memory().unwrap();
-        db.upsert_config("cloud", "global", "u", "k", "m").unwrap();
-        db.upsert_config("local", "global", "u", "k", "m").unwrap();
-        db.upsert_config("local", "claude", "u", "k", "m").unwrap();
+        db.upsert_config("cloud", "global", "u", "k", "m", None).unwrap();
+        db.upsert_config("local", "global", "u", "k", "m", None).unwrap();
+        db.upsert_config("local", "claude", "u", "k", "m", None).unwrap();
         assert_eq!(
             db.profiles().unwrap(),
             vec!["cloud".to_string(), "local".to_string()]
         );
+    }
+
+    #[test]
+    fn migration_adds_context_window_to_old_databases() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("old.db");
+        {
+            // Build a database with the pre-context_window schema.
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE configs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    profile TEXT NOT NULL DEFAULT 'default',
+                    scope TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    api_key TEXT NOT NULL,
+                    model_name TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                    UNIQUE(profile, scope)
+                );
+                CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO configs (profile, scope, base_url, api_key, model_name)
+                 VALUES ('local', 'claude', 'http://a', 'k', 'm')",
+                [],
+            )
+            .unwrap();
+        }
+        // Opening with current code must add the column and preserve the data.
+        let db = Db::open(&path).unwrap();
+        let cfg = db.get_config("local", "claude").unwrap().unwrap();
+        assert_eq!(cfg.model_name, "m");
+        assert_eq!(cfg.context_window, None);
+        db.upsert_config("local", "claude", "http://a", "k", "m", Some(128000))
+            .unwrap();
+        let cfg = db.get_config("local", "claude").unwrap().unwrap();
+        assert_eq!(cfg.context_window, Some(128000));
     }
 }
