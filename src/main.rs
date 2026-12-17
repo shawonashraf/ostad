@@ -38,11 +38,11 @@ fn cmd_setup() -> Result<()> {
         );
     }
     let db = db::Db::open_default()?;
-    match tui::run_wizard(db)? {
-        tui::Outcome::Saved { profile, scope } => {
+    match tui::wizard::run_wizard(db)? {
+        tui::wizard::Outcome::Saved { profile, scope } => {
             println!("Saved configuration for profile '{profile}' / scope '{scope}'.");
         }
-        tui::Outcome::Cancelled => println!("Setup cancelled; nothing was saved."),
+        tui::wizard::Outcome::Cancelled => println!("Setup cancelled; nothing was saved."),
     }
     Ok(())
 }
