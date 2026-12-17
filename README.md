@@ -37,14 +37,18 @@ Keys: `Up`/`Down` move, `Enter`/`Tab` advance, `Shift+Tab` goes back,
 ### `ostad call`
 
 ```sh
-ostad call shagred=claude                                    # default profile
+ostad call shagred=claude                # default profile, interactive
 ostad call shagred=claude profile=local
-ostad call shagred=codex profile=local -- exec "fix the tests"
+ostad call shagred=codex profile=local   # runs codex interactively
 ```
 
-Everything after `--` is forwarded verbatim to the agent. The agent's exit
-code is propagated. If the agent binary is missing from `$PATH`, ostad says
-so and exits 127.
+ostad just spawns the agent. stdin/stdout/stderr are inherited, so
+interactive agents behave normally, and the agent's exit code is
+propagated. If the agent binary is missing from `$PATH`, ostad says so and
+exits 127.
+
+Any arguments after `--` are forwarded verbatim to the agent, e.g.
+`ostad call shagred=claude -- --continue`.
 
 Config resolution picks the exact `(profile, shagred)` row first, then falls
 back to `(profile, global)`.
