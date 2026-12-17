@@ -1,0 +1,273 @@
+//! TOML provider store: all persistent state lives in one readable,
+//! hand-editable file at `<config dir>/ostad/config.toml` (mode 0600),
+//! written atomically through a temp file plus rename. Replaces the old
+//! SQLite `configs` table.
+// Not wired into any command yet; later tasks consume this store. Drop the
+// allow once the CLI uses it.
+#![allow(dead_code)]
+
+use std::collections::HashSet;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+
+/// One launch target: a name, an OpenAI-compatible base URL, and the key
+/// used to reach it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provider {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+}
+
+impl Provider {
+    /// Build a provider from user input. Trims all fields; the name must be
+    /// non-empty, contain no `/`, and not be `.` or `..`, because it becomes
+    /// a runtime directory name and the CLI argument for `ostad remove <name>`.
+    pub fn new(name: &str, base_url: &str, api_key: &str) -> Result<Self, String> {
+        let name = name.trim();
+        let base_url = base_url.trim();
+        let api_key = api_key.trim();
+        if name.is_empty() {
+            return Err("provider name must not be empty".to_string());
+        }
+        if name.contains('/') {
+            return Err(format!("provider name '{name}' must not contain '/'"));
+        }
+        if name == "." || name == ".." {
+            return Err(format!("provider name '{name}' must not be '.' or '..'"));
+        }
+        if base_url.is_empty() {
+            return Err("base URL must not be empty".to_string());
+        }
+        if api_key.is_empty() {
+            return Err("API key must not be empty".to_string());
+        }
+        Ok(Self {
+            name: name.to_string(),
+            base_url: base_url.to_string(),
+            api_key: api_key.to_string(),
+        })
+    }
+}
+
+/// Every stored provider, serialized as a `[[provider]]` array of tables.
+#[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(rename = "provider", default)]
+    pub providers: Vec<Provider>,
+}
+
+impl Config {
+    /// Insert `p`, replacing any provider with the same name in place.
+    pub fn upsert(&mut self, p: Provider) {
+        match self.providers.iter_mut().find(|e| e.name == p.name) {
+            Some(slot) => *slot = p,
+            None => self.providers.push(p),
+        }
+    }
+
+    /// The provider with this exact name, if any.
+    pub fn get(&self, name: &str) -> Option<&Provider> {
+        self.providers.iter().find(|p| p.name == name)
+    }
+
+    /// Drop the provider with this exact name; false when there is none.
+    pub fn remove(&mut self, name: &str) -> bool {
+        let before = self.providers.len();
+        self.providers.retain(|p| p.name != name);
+        self.providers.len() != before
+    }
+}
+
+/// Root ostad directory: `$XDG_CONFIG_HOME/ostad` (`~/.config/ostad` by
+/// default), matching the old `db::` resolution.
+fn ostad_dir() -> Result<PathBuf> {
+    let base = dirs::config_dir().context("could not determine the system config directory")?;
+    Ok(base.join("ostad"))
+}
+
+/// Path to the provider store file.
+pub fn config_path() -> Result<PathBuf> {
+    Ok(ostad_dir()?.join("config.toml"))
+}
+
+/// Root for per-provider ephemeral runtime files (codex/vibe config.toml).
+pub fn runtime_root() -> Result<PathBuf> {
+    Ok(ostad_dir()?.join("runtime"))
+}
+
+/// Load the config from the default path.
+pub fn load() -> Result<Config> {
+    load_at(&config_path()?)
+}
+
+/// Load the config from `path`. A missing file loads as the default (empty)
+/// config; malformed TOML or duplicate provider names are errors that name
+/// the path.
+pub fn load_at(path: &Path) -> Result<Config> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Config::default());
+        }
+        Err(err) => {
+            return Err(err).context(format!("could not read {}", path.display()));
+        }
+    };
+    let cfg: Config = toml::from_str(&text)
+        .with_context(|| format!("could not parse {}", path.display()))?;
+    let mut seen = HashSet::new();
+    for provider in &cfg.providers {
+        if !seen.insert(provider.name.as_str()) {
+            bail!(
+                "duplicate provider name '{}' in {}",
+                provider.name,
+                path.display()
+            );
+        }
+    }
+    Ok(cfg)
+}
+
+/// Save the config to the default path.
+pub fn save(cfg: &Config) -> Result<()> {
+    save_at(&config_path()?, cfg)
+}
+
+/// Write `cfg` to `path` atomically: serialize, write a `.tmp` sibling with
+/// mode 0600, then rename into place. The temp file is removed on any
+/// failure, and the parent directory is created if needed.
+pub fn save_at(path: &Path, cfg: &Config) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create {}", parent.display()))?;
+    }
+    let text = toml::to_string_pretty(cfg).context("could not serialize the config")?;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    let result = (|| -> Result<()> {
+        std::fs::write(&tmp, &text)
+            .with_context(|| format!("could not write {}", tmp.display()))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("could not set permissions on {}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .with_context(|| format!("could not move {} into place", tmp.display()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp_cfg(providers: &[(&str, &str, &str)]) -> Config {
+        let mut c = Config::default();
+        for (n, u, k) in providers {
+            c.upsert(Provider::new(n, u, k).unwrap());
+        }
+        c
+    }
+
+    #[test]
+    fn save_then_load_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let cfg = tmp_cfg(&[("litellm", "http://h:2023/litellm/v1", "sk-1"),
+                            ("office", "http://o:4000/v1", "sk-2")]);
+        save_at(&path, &cfg).unwrap();
+        assert_eq!(load_at(&path).unwrap(), cfg);
+    }
+
+    #[test]
+    fn missing_and_empty_files_load_as_empty() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        assert_eq!(load_at(&path).unwrap(), Config::default());
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(load_at(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn upsert_replaces_same_name_appends_otherwise() {
+        let mut c = Config::default();
+        c.upsert(Provider::new("a", "u1", "k1").unwrap());
+        c.upsert(Provider::new("b", "u2", "k2").unwrap());
+        c.upsert(Provider::new("a", "u3", "k3").unwrap());
+        assert_eq!(c.providers.len(), 2);
+        assert_eq!(c.get("a").unwrap().base_url, "u3");
+        assert_eq!(c.get("missing"), None);
+    }
+
+    #[test]
+    fn remove_drops_the_provider() {
+        let mut c = tmp_cfg(&[("a", "u", "k")]);
+        assert!(c.remove("a"));
+        assert!(!c.remove("a"));
+        assert!(c.providers.is_empty());
+    }
+
+    #[test]
+    fn provider_new_trims_all_fields() {
+        let p = Provider::new("  name ", " http://h ", " key\n").unwrap();
+        assert_eq!(p.name, "name");
+        assert_eq!(p.base_url, "http://h");
+        assert_eq!(p.api_key, "key");
+    }
+
+    #[test]
+    fn provider_new_rejects_bad_names_and_empty_fields() {
+        assert!(Provider::new("", "u", "k").is_err());
+        assert!(Provider::new("   ", "u", "k").is_err());
+        assert!(Provider::new("a/b", "u", "k").is_err());
+        assert!(Provider::new("..", "u", "k").is_err());
+        assert!(Provider::new(".", "u", "k").is_err());
+        assert!(Provider::new("ok", "", "k").is_err());
+        assert!(Provider::new("ok", "u", "").is_err());
+    }
+
+    #[test]
+    fn malformed_toml_is_a_load_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, "[[provider]] name = 42").unwrap();
+        let err = load_at(&path).unwrap_err().to_string();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+    }
+
+    #[test]
+    fn duplicate_names_are_a_load_error() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, concat!(
+            "[[provider]]\nname = \"a\"\nbase_url = \"u\"\napi_key = \"k\"\n\n",
+            "[[provider]]\nname = \"a\"\nbase_url = \"v\"\napi_key = \"k\"\n",
+        )).unwrap();
+        let err = load_at(&path).unwrap_err().to_string();
+        assert!(err.to_lowercase().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn saved_file_is_mode_0600_and_no_temp_file_remains() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        save_at(&path, &tmp_cfg(&[("a", "u", "k")])).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!path.with_file_name("config.toml.tmp").exists());
+    }
+
+    #[test]
+    fn runtime_root_is_under_config_dir() {
+        let root = runtime_root().unwrap();
+        assert!(root.ends_with("ostad/runtime"));
+    }
+}
