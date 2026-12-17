@@ -87,6 +87,8 @@ struct Wizard {
     api_key: String,
     model_name: String,
     context_window: Option<i64>,
+    /// True when the context window came from the endpoint's model listing.
+    context_detected: bool,
     /// True when (profile, scope) already existed and is being edited.
     editing: bool,
     /// Validation message for the current step, cleared on every key.
@@ -114,6 +116,7 @@ impl Wizard {
             api_key: String::new(),
             model_name: String::new(),
             context_window: None,
+            context_detected: false,
             editing: false,
             error: None,
         }
@@ -336,6 +339,14 @@ fn advance_from(w: &mut Wizard, which: TextStep) {
         }
         TextStep::ModelName => {
             w.step = Step::ContextWindow;
+            w.context_detected = false;
+            // The endpoint's own number beats anything typed earlier.
+            if let Some(max) =
+                crate::endpoint::max_input_tokens(&w.base_url, &w.api_key, &w.model_name)
+            {
+                w.context_window = Some(max);
+                w.context_detected = true;
+            }
             w.input = context_window_input(w.context_window);
         }
         TextStep::ContextWindow => w.step = Step::Review,
@@ -509,6 +520,9 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
         Step::ProfileNew => "Short name like 'default', 'local', 'cloud'.",
         Step::ScopeCustom => "Any scope name; 'global' covers every shagred in the profile.",
         Step::BaseUrl => "e.g. http://localhost:2023/litellm",
+        Step::ContextWindow if w.context_detected => {
+            "Detected from the endpoint: the model's maximum input context. Override, or clear to skip."
+        }
         Step::ContextWindow => "Max context tokens, e.g. 1048576. Enter on empty to skip.",
         _ => "",
     };
@@ -517,7 +531,8 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
             Paragraph::new(Line::from(Span::styled(
                 hint,
                 Style::new().fg(Color::DarkGray),
-            ))),
+            )))
+            .wrap(Wrap { trim: false }),
             chunks[1],
         );
     }

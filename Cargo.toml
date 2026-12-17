@@ -11,7 +11,9 @@ crossterm = "0.28"
 dirs = "5"
 ratatui = "0.29"
 rusqlite = { version = "0.32", features = ["bundled"] }
+serde_json = "1.0.157"
 toml = { version = "0.8", features = ["preserve_order"] }
+ureq = "3.6.0"
 
 [dev-dependencies]
 tempfile = "3"

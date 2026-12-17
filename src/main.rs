@@ -1,5 +1,6 @@
 mod cli;
 mod db;
+mod endpoint;
 mod runner;
 mod shagred;
 mod tui;

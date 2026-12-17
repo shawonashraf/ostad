@@ -12,7 +12,7 @@ cargo build --release   # Rust 2024 edition
 
 ### `ostad setup`
 
-ratatui wizard: profile, scope (`global` / `claude` / `codex` / `vibe` / custom), base URL, API key (masked input), model name, optional context window. Existing configs are pre-filled. Keys: up/down, Enter/Tab next, Shift+Tab back, Esc/Ctrl+C cancel.
+ratatui wizard: profile, scope (`global` / `claude` / `codex` / `vibe` / custom), base URL, API key (masked input), model name, optional context window. Existing configs are pre-filled. The context window is pre-filled with the model's maximum input context when the endpoint reports it (LiteLLM-style `/v1/models` with `max_input_tokens`); otherwise the field starts empty. Needs an interactive terminal. Keys: up/down, Enter/Tab next, Shift+Tab back, Esc/Ctrl+C cancel.
 
 ### `ostad call`
 
