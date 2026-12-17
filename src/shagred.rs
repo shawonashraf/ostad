@@ -1,0 +1,269 @@
+//! Shagred launch specifications: the environment variables and ephemeral
+//! runtime config files each coding agent needs before it is spawned.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+
+use crate::db::ConfigRow;
+
+/// Shagreds ostad knows how to launch.
+pub const KNOWN_SHAGREDS: [&str; 3] = ["claude", "codex", "vibe"];
+
+pub fn is_known(shagred: &str) -> bool {
+    KNOWN_SHAGREDS.contains(&shagred)
+}
+
+/// Environment variables to inject on top of the current process environment.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct EnvSpec {
+    pub vars: Vec<(String, String)>,
+}
+
+impl EnvSpec {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, key: &str, value: impl Into<String>) {
+        self.vars.push((key.to_string(), value.into()));
+    }
+
+    /// Look up a variable (last write wins, like a real environment).
+    #[cfg(test)]
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.vars
+            .iter()
+            .rev()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Build the launch environment for `shagred` from a resolved config row.
+///
+/// claude only needs env vars. codex and vibe additionally get a
+/// profile-isolated runtime directory under `runtime_root` holding their
+/// config.toml, and CODEX_HOME / VIBE_HOME pointing at it.
+pub fn prepare(shagred: &str, cfg: &ConfigRow, runtime_root: &Path) -> Result<EnvSpec> {
+    let mut env = EnvSpec::new();
+    match shagred {
+        "claude" => claude_env(&mut env, cfg),
+        "codex" => codex_prepare(&mut env, cfg, runtime_root)?,
+        "vibe" => vibe_prepare(&mut env, cfg, runtime_root)?,
+        other => bail!(
+            "unknown shagred '{other}'; ostad knows: {}",
+            KNOWN_SHAGREDS.join(", ")
+        ),
+    }
+    Ok(env)
+}
+
+fn claude_env(env: &mut EnvSpec, cfg: &ConfigRow) {
+    env.set("ANTHROPIC_BASE_URL", &cfg.base_url);
+    env.set("ANTHROPIC_AUTH_TOKEN", &cfg.api_key);
+    env.set("ANTHROPIC_DEFAULT_OPUS_MODEL", &cfg.model_name);
+    env.set("ANTHROPIC_DEFAULT_SONNET_MODEL", &cfg.model_name);
+    env.set("ANTHROPIC_DEFAULT_HAIKU_MODEL", &cfg.model_name);
+    env.set("API_TIMEOUT_MS", "3000000");
+    env.set("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+}
+
+fn codex_prepare(env: &mut EnvSpec, cfg: &ConfigRow, runtime_root: &Path) -> Result<()> {
+    let home = runtime_root.join(&cfg.profile).join("codex");
+    write_runtime_config(&home, &codex_config_toml(cfg))?;
+    env.set("OPENAI_API_KEY", &cfg.api_key);
+    env.set("OPENAI_BASE_URL", &cfg.base_url);
+    env.set("CODEX_HOME", home.display().to_string());
+    Ok(())
+}
+
+fn vibe_prepare(env: &mut EnvSpec, cfg: &ConfigRow, runtime_root: &Path) -> Result<()> {
+    let home = runtime_root.join(&cfg.profile).join("vibe");
+    write_runtime_config(&home, &vibe_config_toml(cfg))?;
+    env.set("OSTAD_VIBE_API_KEY", &cfg.api_key);
+    env.set("VIBE_HOME", home.display().to_string());
+    Ok(())
+}
+
+fn write_runtime_config(dir: &Path, contents: &str) -> Result<()> {
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("could not create runtime directory {}", dir.display()))?;
+    let path = dir.join("config.toml");
+    std::fs::write(&path, contents)
+        .with_context(|| format!("could not write {}", path.display()))?;
+    Ok(())
+}
+
+/// codex v0.119+ reads providers from $CODEX_HOME/config.toml.
+fn codex_config_toml(cfg: &ConfigRow) -> String {
+    let mut doc = toml::Table::new();
+    doc.insert(
+        "model".into(),
+        toml::Value::String(cfg.model_name.clone()),
+    );
+    doc.insert(
+        "model_provider".into(),
+        toml::Value::String("ostad".into()),
+    );
+    let mut provider = toml::Table::new();
+    provider.insert("name".into(), toml::Value::String("Ostad".into()));
+    provider.insert(
+        "base_url".into(),
+        toml::Value::String(cfg.base_url.clone()),
+    );
+    provider.insert(
+        "wire_api".into(),
+        toml::Value::String("responses".into()),
+    );
+    provider.insert(
+        "env_key".into(),
+        toml::Value::String("OPENAI_API_KEY".into()),
+    );
+    let mut providers = toml::Table::new();
+    providers.insert("ostad".into(), toml::Value::Table(provider));
+    doc.insert("model_providers".into(), toml::Value::Table(providers));
+    toml::to_string_pretty(&doc).expect("static TOML document always serializes")
+}
+
+/// vibe reads custom providers and the active model from $VIBE_HOME/config.toml.
+fn vibe_config_toml(cfg: &ConfigRow) -> String {
+    let mut doc = toml::Table::new();
+    doc.insert(
+        "active_model".into(),
+        toml::Value::String(cfg.model_name.clone()),
+    );
+    let mut provider = toml::Table::new();
+    provider.insert(
+        "api_base".into(),
+        toml::Value::String(cfg.base_url.clone()),
+    );
+    provider.insert(
+        "api_key_env_var".into(),
+        toml::Value::String("OSTAD_VIBE_API_KEY".into()),
+    );
+    let mut providers = toml::Table::new();
+    providers.insert("ostad".into(), toml::Value::Table(provider));
+    doc.insert("providers".into(), toml::Value::Table(providers));
+    toml::to_string_pretty(&doc).expect("static TOML document always serializes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn cfg(profile: &str, scope: &str) -> ConfigRow {
+        ConfigRow {
+            profile: profile.into(),
+            scope: scope.into(),
+            base_url: "http://localhost:2023/litellm".into(),
+            api_key: "sk-…4321".into(),
+            model_name: "Qwen4-35B-A3B-oQ8e-mtp".into(),
+        }
+    }
+
+    #[test]
+    fn claude_env_has_all_seven_variables() {
+        let env = prepare("claude", &cfg("local", "claude"), Path::new("/tmp/unused")).unwrap();
+        let expected = [
+            ("ANTHROPIC_BASE_URL", "http://localhost:2023/litellm"),
+            ("ANTHROPIC_AUTH_TOKEN", "sk-…4321"),
+            ("ANTHROPIC_DEFAULT_OPUS_MODEL", "Qwen4-35B-A3B-oQ8e-mtp"),
+            ("ANTHROPIC_DEFAULT_SONNET_MODEL", "Qwen4-35B-A3B-oQ8e-mtp"),
+            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", "Qwen4-35B-A3B-oQ8e-mtp"),
+            ("API_TIMEOUT_MS", "3000000"),
+            ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+        ];
+        assert_eq!(env.vars.len(), expected.len());
+        for (key, value) in expected {
+            assert_eq!(env.get(key), Some(value), "missing or wrong {key}");
+        }
+    }
+
+    #[test]
+    fn codex_writes_profile_isolated_config_and_sets_codex_home() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let env = prepare("codex", &cfg("local", "codex"), root).unwrap();
+
+        let home = root.join("local").join("codex");
+        assert_eq!(env.get("CODEX_HOME"), Some(home.to_str().unwrap()));
+        assert_eq!(env.get("OPENAI_API_KEY"), Some("sk-…4321"));
+        assert_eq!(
+            env.get("OPENAI_BASE_URL"),
+            Some("http://localhost:2023/litellm")
+        );
+
+        let contents = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let doc: toml::Table = toml::from_str(&contents).unwrap();
+        assert_eq!(
+            doc["model"].as_str().unwrap(),
+            "Qwen4-35B-A3B-oQ8e-mtp"
+        );
+        assert_eq!(doc["model_provider"].as_str().unwrap(), "ostad");
+        let provider = &doc["model_providers"]["ostad"];
+        assert_eq!(provider["name"].as_str().unwrap(), "Ostad");
+        assert_eq!(
+            provider["base_url"].as_str().unwrap(),
+            "http://localhost:2023/litellm"
+        );
+        assert_eq!(provider["wire_api"].as_str().unwrap(), "responses");
+        assert_eq!(provider["env_key"].as_str().unwrap(), "OPENAI_API_KEY");
+    }
+
+    #[test]
+    fn vibe_writes_profile_isolated_config_and_sets_vibe_home() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let env = prepare("vibe", &cfg("local", "vibe"), root).unwrap();
+
+        let home = root.join("local").join("vibe");
+        assert_eq!(env.get("VIBE_HOME"), Some(home.to_str().unwrap()));
+        assert_eq!(env.get("OSTAD_VIBE_API_KEY"), Some("sk-…4321"));
+
+        let contents = std::fs::read_to_string(home.join("config.toml")).unwrap();
+        let doc: toml::Table = toml::from_str(&contents).unwrap();
+        assert_eq!(
+            doc["active_model"].as_str().unwrap(),
+            "Qwen4-35B-A3B-oQ8e-mtp"
+        );
+        let provider = &doc["providers"]["ostad"];
+        assert_eq!(
+            provider["api_base"].as_str().unwrap(),
+            "http://localhost:2023/litellm"
+        );
+        assert_eq!(
+            provider["api_key_env_var"].as_str().unwrap(),
+            "OSTAD_VIBE_API_KEY"
+        );
+    }
+
+    #[test]
+    fn profiles_do_not_collide() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        prepare("codex", &cfg("local", "codex"), root).unwrap();
+        prepare("codex", &cfg("cloud", "codex"), root).unwrap();
+        assert!(root.join("local").join("codex").join("config.toml").exists());
+        assert!(root.join("cloud").join("codex").join("config.toml").exists());
+        let local: toml::Table = toml::from_str(
+            &std::fs::read_to_string(root.join("local").join("codex").join("config.toml"))
+                .unwrap(),
+        )
+        .unwrap();
+        let cloud: toml::Table = toml::from_str(
+            &std::fs::read_to_string(root.join("cloud").join("codex").join("config.toml"))
+                .unwrap(),
+        )
+        .unwrap();
+        // same model, separate isolated files
+        assert_eq!(local["model"].as_str(), cloud["model"].as_str());
+    }
+
+    #[test]
+    fn unknown_shagred_is_rejected() {
+        let err = prepare("gemini", &cfg("local", "gemini"), Path::new("/tmp/unused")).unwrap_err();
+        assert!(err.to_string().contains("gemini"));
+    }
+}
