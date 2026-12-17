@@ -1,6 +1,8 @@
 # ostad
 
-CLI that launches coding agents (`claude`, `codex`, `vibe`) with per-profile model configs stored in SQLite.
+CLI that launches coding agents ("shagreds": claude, codex, vibe) against an OpenAI-compatible endpoint such as LiteLLM.
+
+All state is one TOML file. A provider is a name, a base URL, and an API key. Models are never stored: when you launch an agent, ostad asks the provider for its model listing (`/v1/models`) and you pick a model in a TUI.
 
 ## Build
 
@@ -12,34 +14,44 @@ cargo build --release   # Rust 2024 edition
 
 ### `ostad setup`
 
-ratatui wizard: profile, scope (`global` / `claude` / `codex` / `vibe` / custom), base URL, API key (masked input), model name, optional context window. Existing configs are pre-filled. The context window is pre-filled with the model's maximum input context when the endpoint reports it (LiteLLM-style `/v1/models` with `max_input_tokens`); otherwise the field starts empty. Needs an interactive terminal. Keys: up/down, Enter/Tab next, Shift+Tab back, Esc/Ctrl+C cancel.
+ratatui wizard: pick an existing provider to edit, or add a new one — name, base URL, API key (masked input). Between the API key and the review step, a best-effort connection test fetches the model listing and reports how many models were found; on failure it shows a warning but saving is never blocked. Review, then save (saving a provider whose name already exists updates it). Needs an interactive terminal. Keys: up/down, Enter/Tab next, Shift+Tab back, Esc/Ctrl+C cancel.
 
-### `ostad call`
+### `ostad call <agent>`
 
 ```sh
-ostad call shagred=claude
-ostad call shagred=claude profile=local
-ostad call shagred=codex -- --continue
+ostad call claude
+ostad call codex -- --continue
 ```
 
+- `agent` is one of `claude`, `codex`, `vibe`.
 - Spawns the agent with inherited stdio, propagates its exit code.
 - Exits 127 if the agent binary is not on `$PATH`.
-- Args after `--` are forwarded to the agent.
-- Config resolution: exact `(profile, shagred)` row, fallback `(profile, global)`.
+- Args after `--` are forwarded verbatim to the agent.
+- Needs an interactive terminal: the picker is a TUI.
 
-### `ostad default <profile>`
+Picker flow: with more than one provider, pick one (exactly one provider skips this step); ostad fetches that provider's model listing live; pick a model; the agent launches. If the listing reports a context window it is shown beside the model id. An unreachable provider or an empty listing is a clear error, not an empty picker. Cancelling exits without launching.
 
-Sets the default profile. Refuses profiles with no configs.
+### `ostad list`
 
-### `ostad list [profile=<name>]`
+Table with NAME, BASE URL, API KEY (masked: `sk-...xxxx`, `****` if shorter than 8 chars).
 
-Table with masked keys (`sk-...xxxx`, `****` if shorter than 8 chars). Default profile marked `*`.
+### `ostad remove <name>`
+
+Deletes the provider named `<name>` (see `ostad list`). Errors when the name is unknown. The provider's runtime directory is left on disk.
 
 ## Storage
 
-- DB: `$HOME/.config/ostad/ostad.db` (respects `XDG_CONFIG_HOME`).
-- Runtime: `$HOME/.config/ostad/runtime/<profile>/<shagred>/config.toml` for codex and vibe.
-- API keys: plaintext in the DB, displayed masked only.
+- Config: `$HOME/.config/ostad/config.toml` (respects `XDG_CONFIG_HOME`), mode 0600, written atomically. Each provider is one `[[provider]]` table:
+
+  ```toml
+  [[provider]]
+  name     = "litellm-local"
+  base_url = "http://192.168.0.166:2023/litellm/v1"
+  api_key  = "sk-…"
+  ```
+
+- API keys: plaintext in the file, displayed masked only.
+- Runtime: `$HOME/.config/ostad/runtime/<provider>/<agent>/config.toml` for codex and vibe.
 
 ## Launch details per shagred
 
@@ -53,23 +65,24 @@ Table with masked keys (`sk-...xxxx`, `****` if shorter than 8 chars). Default p
   spawn so shell values can't override ostad's.
 
 **codex** — writes `config.toml` (`model`, `model_provider`, `model_providers.ostad`
-with `wire_api = "responses"`, optional `model_context_window`) into a per-profile
+with `wire_api = "responses"`, optional `model_context_window`) into a per-provider
 `CODEX_HOME`; sets `OPENAI_API_KEY`, `OPENAI_BASE_URL`, `CODEX_HOME`. Needed because
 codex v0.119+ ignores `OPENAI_BASE_URL`.
 
-**vibe** — writes `config.toml` (`active_model`, `providers.ostad`) into a per-profile
+**vibe** — writes `config.toml` (`active_model`, `providers.ostad`) into a per-provider
 `VIBE_HOME`; sets `OSTAD_VIBE_API_KEY`, `VIBE_HOME`.
 
 ## Known cosmetic warnings
 
-- codex: `Model metadata not found` for custom model names. Setting a context window
-  makes ostad emit `model_context_window`, which codex honors. Full silence would
-  require a per-model catalog file.
+- codex: `Model metadata not found` for custom model names. When the model listing
+  reports a context window (LiteLLM adds `max_input_tokens` / `max_tokens`), ostad
+  emits `model_context_window`, which codex honors. Full silence would require a
+  per-model catalog file.
 - claude: `[claude-code:unrecognized_model]` for custom model names.
 
 ## Development
 
 ```sh
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 ```
