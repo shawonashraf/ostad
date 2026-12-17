@@ -1,17 +1,40 @@
-//! Best-effort queries against the configured model endpoint (an
-//! OpenAI-compatible `/models` listing) for metadata ostad can put to use,
-//! like the model's maximum input context.
+//! Queries against the configured model endpoint (an OpenAI-compatible
+//! `/models` listing) for the models it serves and the metadata ostad can put
+//! to use, like a model's maximum input context.
 
 use std::time::Duration;
 
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
-/// Look up the model's maximum input context on the endpoint. Returns None
-/// on any problem — unreachable endpoint, model not listed, limit not
-/// reported — so callers can treat detection as an optional convenience.
+/// One model the endpoint advertises. `context_window` is None when the
+/// listing does not report one for this model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelInfo {
+    pub id: String,
+    pub context_window: Option<i64>,
+}
+
+/// Transitional: the setup wizard still looks up one model's context window
+/// and treats every failure as "unknown". Drop it once the wizard reads the
+/// listing from `list_models` itself.
 pub fn max_input_tokens(base_url: &str, api_key: &str, model: &str) -> Option<i64> {
-    let body = fetch_models(base_url, api_key).ok()?;
-    parse_max_input_tokens(&body, model)
+    list_models(base_url, api_key)
+        .ok()?
+        .into_iter()
+        .find(|m| m.id == model)
+        .and_then(|m| m.context_window)
+}
+
+/// Fetch the endpoint's model listing. Errors name the base URL and what
+/// went wrong, because the model picker shows them to the user verbatim.
+pub fn list_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>> {
+    let body = match fetch_models(base_url, api_key) {
+        Ok(body) => body,
+        Err(ureq::Error::StatusCode(code)) => bail!("endpoint {base_url} returned HTTP {code}"),
+        Err(err) => bail!("could not reach {base_url}: {err}"),
+    };
+    parse_models(&body).with_context(|| format!("could not parse the model listing at {base_url}"))
 }
 
 /// OpenAI client convention: `{base}/models` when the URL already carries a
@@ -37,18 +60,30 @@ fn fetch_models(base_url: &str, api_key: &str) -> Result<String, ureq::Error> {
     resp.body_mut().read_to_string()
 }
 
-/// Pull `max_input_tokens` (or `max_tokens`) for `model` out of a
-/// `/models`-style JSON response. LiteLLM adds these fields to the standard
-/// listing; plain OpenAI-compatible servers usually omit them.
-fn parse_max_input_tokens(body: &str, model: &str) -> Option<i64> {
-    let parsed: Value = serde_json::from_str(body).ok()?;
-    let entry = parsed.get("data")?.as_array()?.iter().find(|m| {
-        m.get("id").and_then(Value::as_str) == Some(model)
-    })?;
-    entry
-        .get("max_input_tokens")
-        .or_else(|| entry.get("max_tokens"))
-        .and_then(Value::as_i64)
+/// Turn a `/models`-style JSON body into a model list. Entries without a
+/// string `id` are skipped; a missing or non-array `data` is an error, an
+/// empty `data` array is a valid empty listing. LiteLLM adds
+/// `max_input_tokens`/`max_tokens` to the standard listing; plain
+/// OpenAI-compatible servers usually omit them.
+pub(crate) fn parse_models(body: &str) -> Result<Vec<ModelInfo>> {
+    let parsed: Value = serde_json::from_str(body).context("the response is not valid JSON")?;
+    let data = parsed
+        .get("data")
+        .and_then(Value::as_array)
+        .context("the response has no `data` array")?;
+    Ok(data
+        .iter()
+        .filter_map(|entry| {
+            let id = entry.get("id")?.as_str()?;
+            Some(ModelInfo {
+                id: id.to_string(),
+                context_window: entry
+                    .get("max_input_tokens")
+                    .or_else(|| entry.get("max_tokens"))
+                    .and_then(Value::as_i64),
+            })
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -77,30 +112,47 @@ mod tests {
             {"id":"other","object":"model"},
             {"id":"Qwen4-35B-A3B-oQ8e-mtp","object":"model",
              "max_input_tokens":1048576,"max_output_tokens":1048576}]}"#;
-        assert_eq!(
-            parse_max_input_tokens(body, "Qwen4-35B-A3B-oQ8e-mtp"),
-            Some(1048576)
-        );
-        assert_eq!(parse_max_input_tokens(body, "absent"), None);
+        assert_eq!(parse_models(body).unwrap(), vec![
+            ModelInfo { id: "other".into(), context_window: None },
+            ModelInfo { id: "Qwen4-35B-A3B-oQ8e-mtp".into(), context_window: Some(1048576) },
+        ]);
     }
 
     #[test]
     fn falls_back_to_max_tokens() {
-        let body = r#"{"data":[{"id":"m","max_tokens":202752}]}"#;
-        assert_eq!(parse_max_input_tokens(body, "m"), Some(202752));
+        assert_eq!(
+            parse_models(r#"{"data":[{"id":"m","max_tokens":202752}]}"#).unwrap(),
+            vec![ModelInfo { id: "m".into(), context_window: Some(202752) }]
+        );
     }
 
     #[test]
-    fn bad_or_bare_responses_are_none() {
-        assert_eq!(parse_max_input_tokens("not json", "m"), None);
-        assert_eq!(parse_max_input_tokens(r#"{"data":[]}"#, "m"), None);
-        assert_eq!(parse_max_input_tokens(r#"{"data":[{"id":"m"}]}"#, "m"), None);
-        assert_eq!(parse_max_input_tokens("{}", "m"), None);
+    fn skips_entries_without_id() {
+        assert_eq!(parse_models(r#"{"data":[{"object":"model"}]}"#).unwrap(), vec![]);
     }
 
     #[test]
-    fn unreachable_endpoint_is_none_and_quick() {
-        // Nothing listens on port 1; the call must fail fast, not panic.
+    fn bad_json_or_shape_is_an_error() {
+        assert!(parse_models("not json").is_err());
+        assert!(parse_models("{}").is_err());
+        assert!(parse_models(r#"{"data":{}}"#).is_err());
+    }
+
+    #[test]
+    fn empty_listing_is_ok_and_empty() {
+        assert_eq!(parse_models(r#"{"data":[]}"#).unwrap(), vec![]);
+    }
+
+    #[test]
+    fn unreachable_endpoint_is_a_fast_clear_error() {
+        let err = list_models("http://127.0.0.1:1", "k").unwrap_err().to_string();
+        assert!(err.contains("127.0.0.1:1"), "{err}");
+    }
+
+    #[test]
+    fn wrapper_still_swallows_failures() {
+        // Nothing listens on port 1; the transitional wrapper must still
+        // report None rather than panic or surface the error.
         assert_eq!(max_input_tokens("http://127.0.0.1:1", "k", "m"), None);
     }
 }
