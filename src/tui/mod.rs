@@ -13,6 +13,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style, Stylize};
 use ratatui::widgets::{List, ListItem, ListState};
 
+pub(crate) mod picker;
 pub(crate) mod wizard;
 
 // ---------------------------------------------------------------------------
