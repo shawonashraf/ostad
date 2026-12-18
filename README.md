@@ -1,8 +1,10 @@
 # ostad
 
-CLI that launches coding agents ("shagreds": claude, codex, vibe) against an OpenAI-compatible endpoint such as LiteLLM.
+![manna][./images/manna.png]
 
-All state is one TOML file. A provider is a name, a base URL, and an API key. Models are never stored: when you launch an agent, ostad asks the provider for its model listing (`/v1/models`) and you pick a model in a TUI.
+CLI that launches coding agents ("shagreds": claude, codex, vibe) with local or custom LLM configs.
+
+
 
 ## Build
 
