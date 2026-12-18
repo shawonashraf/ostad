@@ -20,7 +20,7 @@ pub struct Cli {
 pub enum Command {
     /// Interactive wizard to create or update a provider configuration
     Setup,
-    /// Launch a shagred: pick a provider and model, or pass them through
+    /// Launch a shagred: pick a provider and model, then forward arguments after `--`
     Call {
         /// Shagred to launch (claude, codex, or vibe)
         agent: String,

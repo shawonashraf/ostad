@@ -1,7 +1,6 @@
 //! TOML provider store: all persistent state lives in one readable,
 //! hand-editable file at `<config dir>/ostad/config.toml` (mode 0600),
-//! written atomically through a temp file plus rename. Replaces the old
-//! SQLite `configs` table.
+//! written atomically through a temp file plus rename.
 
 use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
@@ -27,15 +26,7 @@ impl Provider {
         let name = name.trim();
         let base_url = base_url.trim();
         let api_key = api_key.trim();
-        if name.is_empty() {
-            return Err("provider name must not be empty".to_string());
-        }
-        if name.contains('/') {
-            return Err(format!("provider name '{name}' must not contain '/'"));
-        }
-        if name == "." || name == ".." {
-            return Err(format!("provider name '{name}' must not be '.' or '..'"));
-        }
+        validate_name(name)?;
         if base_url.is_empty() {
             return Err("base URL must not be empty".to_string());
         }
@@ -50,8 +41,31 @@ impl Provider {
     }
 }
 
+/// Name rules for providers: the name becomes a runtime directory name and
+/// the CLI argument for `ostad remove <name>`, so it must be non-empty,
+/// contain no `/`, and not be `.` or `..`. Shared by `Provider::new` and
+/// re-checked at load time so hand-edited files cannot smuggle in
+/// path-traversal names.
+fn validate_name(name: &str) -> Result<(), String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(format!("provider name '{name}' must not be empty"));
+    }
+    if trimmed.contains('/') {
+        return Err(format!("provider name '{name}' must not contain '/'"));
+    }
+    if trimmed == "." || trimmed == ".." {
+        return Err(format!("provider name '{name}' must not be '.' or '..'"));
+    }
+    Ok(())
+}
+
 /// Every stored provider, serialized as a `[[provider]]` array of tables.
+/// Unknown top-level keys are rejected so a hand-edit typo (for example a
+/// plural `[[providers]]` table) cannot load as an empty config and then
+/// silently overwrite the file on the next save.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(rename = "provider", default)]
     pub providers: Vec<Provider>,
@@ -82,7 +96,7 @@ impl Config {
 }
 
 /// Root ostad directory: `$XDG_CONFIG_HOME/ostad` (`~/.config/ostad` by
-/// default), matching the old `db::` resolution.
+/// default), holding `config.toml` and the per-provider `runtime` tree.
 fn ostad_dir() -> Result<PathBuf> {
     let base = dirs::config_dir().context("could not determine the system config directory")?;
     Ok(base.join("ostad"))
@@ -104,8 +118,8 @@ pub fn load() -> Result<Config> {
 }
 
 /// Load the config from `path`. A missing file loads as the default (empty)
-/// config; malformed TOML or duplicate provider names are errors that name
-/// the path.
+/// config; malformed TOML, unknown top-level keys, invalid provider names, or
+/// duplicate provider names are errors that name the path.
 pub fn load_at(path: &Path) -> Result<Config> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -120,6 +134,9 @@ pub fn load_at(path: &Path) -> Result<Config> {
         .with_context(|| format!("could not parse {}", path.display()))?;
     let mut seen = HashSet::new();
     for provider in &cfg.providers {
+        if let Err(err) = validate_name(&provider.name) {
+            bail!("invalid provider name in {}: {err}", path.display());
+        }
         if !seen.insert(provider.name.as_str()) {
             bail!(
                 "duplicate provider name '{}' in {}",
@@ -252,6 +269,47 @@ mod tests {
         )).unwrap();
         let err = load_at(&path).unwrap_err().to_string();
         assert!(err.to_lowercase().contains("duplicate"), "{err}");
+    }
+
+    #[test]
+    fn unknown_top_level_keys_are_rejected() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        // A hand-edited `[[providers]]` (plural) must be an error, not a
+        // silent empty config that the next save would overwrite.
+        std::fs::write(&path, "[[providers]]\nname = \"a\"\nbase_url = \"u\"\napi_key = \"k\"\n").unwrap();
+        let err = format!("{:#}", load_at(&path).unwrap_err());
+        assert!(err.contains("unknown field"), "{err}");
+        assert!(err.contains("providers"), "{err}");
+        // The singular `[[provider]]` spelling is the on-disk format.
+        std::fs::write(&path, "[[provider]]\nname = \"a\"\nbase_url = \"u\"\napi_key = \"k\"\n").unwrap();
+        assert_eq!(load_at(&path).unwrap().providers.len(), 1);
+    }
+
+    #[test]
+    fn hand_edited_bad_provider_names_are_rejected() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        for bad in ["../../evil", "work/laptop", ".", "..", "   "] {
+            std::fs::write(&path, format!(
+                "[[provider]]\nname = \"{bad}\"\nbase_url = \"u\"\napi_key = \"k\"\n"
+            )).unwrap();
+            let err = format!("{:#}", load_at(&path).unwrap_err());
+            assert!(err.contains(&path.display().to_string()), "{err}");
+            assert!(err.contains(bad), "{err}");
+        }
+        std::fs::write(&path, "[[provider]]\nname = \"ok\"\nbase_url = \"u\"\napi_key = \"k\"\n").unwrap();
+        assert_eq!(load_at(&path).unwrap().providers.len(), 1);
+    }
+
+    #[test]
+    fn serialized_format_pins_the_on_disk_wire_format() {
+        let cfg = tmp_cfg(&[("litellm", "http://h:2023/litellm/v1", "sk-1")]);
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        assert!(text.contains("[[provider]]"), "{text}");
+        assert!(text.contains("name = \"litellm\""), "{text}");
+        assert!(text.contains("base_url = \"http://h:2023/litellm/v1\""), "{text}");
+        assert!(text.contains("api_key = \"sk-1\""), "{text}");
     }
 
     #[test]
