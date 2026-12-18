@@ -52,9 +52,10 @@ fn fetch_models(base_url: &str, api_key: &str) -> Result<String, ureq::Error> {
 
 /// Turn a `/models`-style JSON body into a model list. Entries without a
 /// string `id` are skipped; a missing or non-array `data` is an error, an
-/// empty `data` array is a valid empty listing. LiteLLM adds
-/// `max_input_tokens`/`max_tokens` to the standard listing; plain
-/// OpenAI-compatible servers usually omit them.
+/// empty `data` array is a valid empty listing. LiteLLM reports
+/// `max_input_tokens` (prompt limit) and `max_output_tokens` (completion
+/// limit); the legacy `max_tokens` field is ambiguous and is not used as a
+/// context window.
 pub(crate) fn parse_models(body: &str) -> Result<Vec<ModelInfo>> {
     let parsed: Value = serde_json::from_str(body).context("the response is not valid JSON")?;
     let data = parsed
@@ -67,10 +68,7 @@ pub(crate) fn parse_models(body: &str) -> Result<Vec<ModelInfo>> {
             let id = entry.get("id")?.as_str()?;
             Some(ModelInfo {
                 id: id.to_string(),
-                context_window: entry
-                    .get("max_input_tokens")
-                    .or_else(|| entry.get("max_tokens"))
-                    .and_then(Value::as_i64),
+                context_window: entry.get("max_input_tokens").and_then(Value::as_i64),
             })
         })
         .collect())
@@ -109,10 +107,16 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_max_tokens() {
+    fn max_tokens_is_not_a_context_window() {
+        // LiteLLM's legacy `max_tokens` can mean the output cap; treating it
+        // as the input context would hand codex a too-small window.
         assert_eq!(
             parse_models(r#"{"data":[{"id":"m","max_tokens":202752}]}"#).unwrap(),
-            vec![ModelInfo { id: "m".into(), context_window: Some(202752) }]
+            vec![ModelInfo { id: "m".into(), context_window: None }]
+        );
+        assert_eq!(
+            parse_models(r#"{"data":[{"id":"m","max_output_tokens":202752}]}"#).unwrap(),
+            vec![ModelInfo { id: "m".into(), context_window: None }]
         );
     }
 

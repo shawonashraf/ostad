@@ -3,7 +3,8 @@
 //! written atomically through a temp file plus rename.
 
 use std::collections::HashSet;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -166,10 +167,21 @@ pub fn save_at(path: &Path, cfg: &Config) -> Result<()> {
     tmp_name.push(".tmp");
     let tmp = PathBuf::from(tmp_name);
     let result = (|| -> Result<()> {
-        std::fs::write(&tmp, &text)
-            .with_context(|| format!("could not write {}", tmp.display()))?;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)
+            .with_context(|| format!("could not create {}", tmp.display()))?;
+        // `mode` is masked by the umask and ignored when the temp file
+        // already exists, so tighten the mode on the open handle before any
+        // key material is written.
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
             .with_context(|| format!("could not set permissions on {}", tmp.display()))?;
+        file.write_all(text.as_bytes())
+            .with_context(|| format!("could not write {}", tmp.display()))?;
+        drop(file);
         std::fs::rename(&tmp, path)
             .with_context(|| format!("could not move {} into place", tmp.display()))?;
         Ok(())

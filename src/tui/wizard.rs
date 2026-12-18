@@ -274,6 +274,12 @@ impl Wizard {
         true
     }
 
+    /// True when saving will replace an existing provider: either the user
+    /// picked one to edit, or a "new" provider reuses an existing name.
+    fn overwrites_existing(&self) -> bool {
+        self.providers.iter().any(|p| p.name == self.name)
+    }
+
     fn advance_from(&mut self, which: TextStep) {
         match which {
             TextStep::Name => {
@@ -519,10 +525,10 @@ fn render_conn_test(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
 }
 
 fn render_review(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
-    let note = if w.editing {
-        "This will OVERWRITE the existing provider."
+    let note = if w.overwrites_existing() {
+        format!("This will OVERWRITE the existing provider '{}'.", w.name)
     } else {
-        "This will create a new provider."
+        "This will create a new provider.".to_string()
     };
     let connection = match &w.test {
         ConnTest::Passed { count, .. } => format!(
@@ -691,6 +697,36 @@ mod tests {
         let saved = config.get("litellm").unwrap();
         assert_eq!(saved.base_url, "http://new:2023/v1");
         assert_eq!(saved.api_key, "sk-old");
+    }
+
+    #[test]
+    fn new_provider_with_an_existing_name_warns_about_overwrite() {
+        let mut config = Config::default();
+        config.upsert(Provider::new("litellm", "http://old:2023/v1", "sk-old").unwrap());
+        let mut w = Wizard::new(config.providers.clone());
+        // Start a brand-new provider and reuse an existing name.
+        press(&mut w, KeyCode::Down);
+        press(&mut w, KeyCode::Enter);
+        assert!(!w.editing, "the new-provider path must not set editing");
+        type_into(&mut w, "litellm");
+        press(&mut w, KeyCode::Enter);
+        type_into(&mut w, "http://new:2023/v1");
+        press(&mut w, KeyCode::Enter);
+        type_into(&mut w, "sk-new");
+        press(&mut w, KeyCode::Enter);
+        w.finish_fetch(Ok(models()));
+        press(&mut w, KeyCode::Enter);
+        assert!(matches!(w.step, Step::Review));
+        // The review must say the save replaces the existing provider.
+        let rows = rendered_rows(&w);
+        assert!(
+            rows.iter().any(|row| row.contains("OVERWRITE")),
+            "review must warn about the overwrite: {rows:?}"
+        );
+        assert!(
+            !rows.iter().any(|row| row.contains("create a new provider")),
+            "review must not claim it creates a provider: {rows:?}"
+        );
     }
 
     #[test]

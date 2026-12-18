@@ -78,7 +78,7 @@ codex v0.119+ ignores `OPENAI_BASE_URL`.
 ## Known cosmetic warnings
 
 - codex: `Model metadata not found` for custom model names. When the model listing
-  reports a context window (LiteLLM adds `max_input_tokens` / `max_tokens`), ostad
+  reports a context window (LiteLLM adds `max_input_tokens`), ostad
   emits `model_context_window`, which codex honors. Full silence would require a
   per-model catalog file.
 - claude: `[claude-code:unrecognized_model]` for custom model names.
