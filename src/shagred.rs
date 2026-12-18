@@ -3,13 +3,52 @@
 
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 
-/// Shagreds ostad knows how to launch.
-pub const KNOWN_SHAGREDS: [&str; 3] = ["claude", "codex", "vibe"];
+/// The coding agents ("shagreds") ostad knows how to launch.
+///
+/// The enum is the single source of truth: the CLI parses `shagred=<name>`
+/// into it, and `prepare` / `runner` take it directly, so an unknown agent
+/// name can never reach runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shagred {
+    Claude,
+    Codex,
+    Vibe,
+}
 
-pub fn is_known(shagred: &str) -> bool {
-    KNOWN_SHAGREDS.contains(&shagred)
+impl Shagred {
+    /// All known shagreds, in canonical order.
+    pub const ALL: [Shagred; 3] = [Shagred::Claude, Shagred::Codex, Shagred::Vibe];
+
+    /// The binary name, also used in user-facing messages.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Shagred::Claude => "claude",
+            Shagred::Codex => "codex",
+            Shagred::Vibe => "vibe",
+        }
+    }
+
+    /// Comma-separated list of known names, for error messages.
+    pub fn known() -> String {
+        Self::ALL
+            .iter()
+            .map(|shagred| shagred.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+impl std::str::FromStr for Shagred {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|shagred| shagred.name() == s)
+            .ok_or_else(|| format!("unknown shagred '{s}'; ostad knows: {}", Self::known()))
+    }
 }
 
 /// Environment variables to inject on top of the current process environment.
@@ -60,16 +99,12 @@ pub struct LaunchSpec {
 /// claude only needs env vars. codex and vibe additionally get a
 /// provider-isolated runtime directory under `runtime_root` holding their
 /// config.toml, and CODEX_HOME / VIBE_HOME pointing at it.
-pub fn prepare(shagred: &str, spec: &LaunchSpec, runtime_root: &Path) -> Result<EnvSpec> {
+pub fn prepare(shagred: Shagred, spec: &LaunchSpec, runtime_root: &Path) -> Result<EnvSpec> {
     let mut env = EnvSpec::new();
     match shagred {
-        "claude" => claude_env(&mut env, spec),
-        "codex" => codex_prepare(&mut env, spec, runtime_root)?,
-        "vibe" => vibe_prepare(&mut env, spec, runtime_root)?,
-        other => bail!(
-            "unknown shagred '{other}'; ostad knows: {}",
-            KNOWN_SHAGREDS.join(", ")
-        ),
+        Shagred::Claude => claude_env(&mut env, spec),
+        Shagred::Codex => codex_prepare(&mut env, spec, runtime_root)?,
+        Shagred::Vibe => vibe_prepare(&mut env, spec, runtime_root)?,
     }
     Ok(env)
 }
@@ -197,7 +232,7 @@ mod tests {
 
     #[test]
     fn claude_env_has_all_seven_variables() {
-        let env = prepare("claude", &spec("local"), Path::new("/tmp/unused")).unwrap();
+        let env = prepare(Shagred::Claude, &spec("local"), Path::new("/tmp/unused")).unwrap();
         let expected = [
             ("ANTHROPIC_BASE_URL", "http://localhost:2023/litellm"),
             ("ANTHROPIC_AUTH_TOKEN", "sk-…4321"),
@@ -215,7 +250,7 @@ mod tests {
 
     #[test]
     fn claude_strips_hijacking_inherited_variables() {
-        let env = prepare("claude", &spec("local"), Path::new("/tmp/unused")).unwrap();
+        let env = prepare(Shagred::Claude, &spec("local"), Path::new("/tmp/unused")).unwrap();
         assert_eq!(env.removes, vec!["ANTHROPIC_API_KEY", "ANTHROPIC_MODEL"]);
     }
 
@@ -223,7 +258,7 @@ mod tests {
     fn claude_base_url_strips_trailing_v1() {
         let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1".into();
-        let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
+        let env = prepare(Shagred::Claude, &row, Path::new("/tmp/unused")).unwrap();
         assert_eq!(
             env.get("ANTHROPIC_BASE_URL"),
             Some("http://localhost:2023/litellm")
@@ -234,7 +269,7 @@ mod tests {
     fn claude_base_url_strips_trailing_slash_and_v1() {
         let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1/".into();
-        let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
+        let env = prepare(Shagred::Claude, &row, Path::new("/tmp/unused")).unwrap();
         assert_eq!(
             env.get("ANTHROPIC_BASE_URL"),
             Some("http://localhost:2023/litellm")
@@ -245,7 +280,7 @@ mod tests {
     fn claude_base_url_without_v1_is_unchanged() {
         let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1beta".into();
-        let env = prepare("claude", &row, Path::new("/tmp/unused")).unwrap();
+        let env = prepare(Shagred::Claude, &row, Path::new("/tmp/unused")).unwrap();
         assert_eq!(
             env.get("ANTHROPIC_BASE_URL"),
             Some("http://localhost:2023/litellm/v1beta")
@@ -257,7 +292,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut row = spec("local");
         row.base_url = "http://localhost:2023/litellm/v1".into();
-        let env = prepare("codex", &row, tmp.path()).unwrap();
+        let env = prepare(Shagred::Codex, &row, tmp.path()).unwrap();
         assert_eq!(
             env.get("OPENAI_BASE_URL"),
             Some("http://localhost:2023/litellm/v1")
@@ -268,7 +303,7 @@ mod tests {
     fn codex_writes_provider_isolated_config_and_sets_codex_home() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let env = prepare("codex", &spec("local"), root).unwrap();
+        let env = prepare(Shagred::Codex, &spec("local"), root).unwrap();
 
         let home = root.join("local").join("codex");
         assert_eq!(env.get("CODEX_HOME"), Some(home.to_str().unwrap()));
@@ -300,7 +335,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut row = spec("local");
         row.context_window = Some(1048576);
-        prepare("codex", &row, tmp.path()).unwrap();
+        prepare(Shagred::Codex, &row, tmp.path()).unwrap();
         let contents =
             std::fs::read_to_string(tmp.path().join("local").join("codex").join("config.toml"))
                 .unwrap();
@@ -311,7 +346,7 @@ mod tests {
     #[test]
     fn codex_config_omits_context_window_when_unset() {
         let tmp = TempDir::new().unwrap();
-        prepare("codex", &spec("local"), tmp.path()).unwrap();
+        prepare(Shagred::Codex, &spec("local"), tmp.path()).unwrap();
         let contents =
             std::fs::read_to_string(tmp.path().join("local").join("codex").join("config.toml"))
                 .unwrap();
@@ -323,7 +358,7 @@ mod tests {
     fn vibe_writes_provider_isolated_config_and_sets_vibe_home() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        let env = prepare("vibe", &spec("local"), root).unwrap();
+        let env = prepare(Shagred::Vibe, &spec("local"), root).unwrap();
 
         let home = root.join("local").join("vibe");
         assert_eq!(env.get("VIBE_HOME"), Some(home.to_str().unwrap()));
@@ -350,8 +385,8 @@ mod tests {
     fn providers_do_not_collide() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path();
-        prepare("codex", &spec("local"), root).unwrap();
-        prepare("codex", &spec("cloud"), root).unwrap();
+        prepare(Shagred::Codex, &spec("local"), root).unwrap();
+        prepare(Shagred::Codex, &spec("cloud"), root).unwrap();
         assert!(root.join("local").join("codex").join("config.toml").exists());
         assert!(root.join("cloud").join("codex").join("config.toml").exists());
         let local: toml::Table = toml::from_str(
@@ -369,8 +404,16 @@ mod tests {
     }
 
     #[test]
+    fn known_names_parse() {
+        assert_eq!("claude".parse::<Shagred>().unwrap(), Shagred::Claude);
+        assert_eq!("codex".parse::<Shagred>().unwrap(), Shagred::Codex);
+        assert_eq!("vibe".parse::<Shagred>().unwrap(), Shagred::Vibe);
+    }
+
+    #[test]
     fn unknown_shagred_is_rejected() {
-        let err = prepare("gemini", &spec("local"), Path::new("/tmp/unused")).unwrap_err();
-        assert!(err.to_string().contains("gemini"));
+        let err = "gemini".parse::<Shagred>().unwrap_err();
+        assert!(err.contains("gemini"));
+        assert!(err.contains("claude, codex, vibe"), "{err}");
     }
 }

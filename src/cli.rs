@@ -3,6 +3,8 @@
 
 use clap::{Parser, Subcommand};
 
+use crate::shagred::Shagred;
+
 #[derive(Parser)]
 #[command(
     name = "ostad",
@@ -22,8 +24,9 @@ pub enum Command {
     Setup,
     /// Launch a shagred: pick a provider and model, then forward arguments after `--`
     Call {
-        /// Shagred to launch (claude, codex, or vibe)
-        agent: String,
+        /// Shagred to launch, as shagred=<name>: claude, codex, or vibe
+        #[arg(value_name = "shagred=<name>", value_parser = parse_shagred)]
+        shagred: Shagred,
         /// Arguments forwarded verbatim to the shagred binary (after `--`)
         #[arg(last = true, allow_hyphen_values = true)]
         extra: Vec<String>,
@@ -37,17 +40,26 @@ pub enum Command {
     },
 }
 
+/// Parse the `shagred=<name>` argument form into a [`Shagred`].
+fn parse_shagred(raw: &str) -> Result<Shagred, String> {
+    let name = raw.strip_prefix("shagred=").ok_or_else(|| {
+        format!("expected shagred=<name> ({}), got '{raw}'", Shagred::known())
+    })?;
+    name.parse::<Shagred>()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
 
     #[test]
-    fn call_takes_positional_agent_and_extra_args() {
-        let cli = Cli::try_parse_from(["ostad", "call", "claude", "--", "-p", "fix tests"]).unwrap();
+    fn call_takes_shagred_pair_and_extra_args() {
+        let cli =
+            Cli::try_parse_from(["ostad", "call", "shagred=claude", "--", "-p", "fix tests"]).unwrap();
         match cli.command {
-            Command::Call { agent, extra } => {
-                assert_eq!(agent, "claude");
+            Command::Call { shagred, extra } => {
+                assert_eq!(shagred, Shagred::Claude);
                 assert_eq!(extra, vec!["-p".to_string(), "fix tests".to_string()]);
             }
             other => panic!("expected call command, got {other:?}"),
@@ -56,10 +68,10 @@ mod tests {
 
     #[test]
     fn call_without_double_dash() {
-        let cli = Cli::try_parse_from(["ostad", "call", "codex"]).unwrap();
+        let cli = Cli::try_parse_from(["ostad", "call", "shagred=codex"]).unwrap();
         match cli.command {
-            Command::Call { agent, extra } => {
-                assert_eq!(agent, "codex");
+            Command::Call { shagred, extra } => {
+                assert_eq!(shagred, Shagred::Codex);
                 assert!(extra.is_empty());
             }
             other => panic!("expected call command, got {other:?}"),
@@ -67,8 +79,31 @@ mod tests {
     }
 
     #[test]
-    fn call_requires_an_agent() {
+    fn call_requires_a_shagred() {
         assert!(Cli::try_parse_from(["ostad", "call"]).is_err());
+    }
+
+    #[test]
+    fn call_requires_the_shagred_prefix() {
+        // A bare name without the `shagred=` prefix is rejected.
+        assert!(Cli::try_parse_from(["ostad", "call", "claude"]).is_err());
+    }
+
+    #[test]
+    fn call_rejects_unknown_shagreds() {
+        assert!(Cli::try_parse_from(["ostad", "call", "shagred=gemini"]).is_err());
+    }
+
+    #[test]
+    fn parse_shagred_messages() {
+        assert_eq!(parse_shagred("shagred=claude").unwrap(), Shagred::Claude);
+        assert_eq!(parse_shagred("shagred=vibe").unwrap(), Shagred::Vibe);
+        let err = parse_shagred("claude").unwrap_err();
+        assert!(err.contains("expected shagred=<name>"), "{err}");
+        assert!(err.contains("claude, codex, vibe"), "{err}");
+        let err = parse_shagred("shagred=gemini").unwrap_err();
+        assert!(err.contains("gemini"), "{err}");
+        assert!(err.contains("claude, codex, vibe"), "{err}");
     }
 
     #[test]
@@ -88,9 +123,7 @@ mod tests {
 
     #[test]
     fn old_surface_is_gone() {
-        // "default" is no longer a command. ("call shagred=claude" still parses
-        // at the CLI layer as an agent named "shagred=claude"; the
-        // unknown-agent check in cmd_call rejects it at runtime.)
+        // "default" is no longer a command.
         assert!(Cli::try_parse_from(["ostad", "default", "local"]).is_err());
     }
 

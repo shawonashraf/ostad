@@ -3,13 +3,14 @@
 
 use std::process::{Command, Stdio};
 
-use crate::shagred::EnvSpec;
+use crate::shagred::{EnvSpec, Shagred};
 
-/// Spawn `shagred` with `extra` arguments and the resolved environment,
-/// inheriting stdin/stdout/stderr so interactive agents keep a working TTY.
-/// Exits this process with the child's exact exit code.
-pub fn run(shagred: &str, extra: &[String], env: &EnvSpec) -> ! {
-    let mut cmd = Command::new(shagred);
+/// Spawn the shagred binary with `extra` arguments and the resolved
+/// environment, inheriting stdin/stdout/stderr so interactive agents keep a
+/// working TTY. Exits this process with the child's exact exit code.
+pub fn run(shagred: Shagred, extra: &[String], env: &EnvSpec) -> ! {
+    let name = shagred.name();
+    let mut cmd = Command::new(name);
     cmd.args(extra)
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -22,12 +23,12 @@ pub fn run(shagred: &str, extra: &[String], env: &EnvSpec) -> ! {
     let status = match cmd.status() {
         Ok(status) => status,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("error: shagred binary '{shagred}' was not found in $PATH");
-            eprintln!("hint : install '{shagred}' or check your PATH, then try again");
+            eprintln!("error: shagred binary '{name}' was not found in $PATH");
+            eprintln!("hint : install '{name}' or check your PATH, then try again");
             std::process::exit(127);
         }
         Err(err) => {
-            eprintln!("error: could not start '{shagred}': {err}");
+            eprintln!("error: could not start '{name}': {err}");
             std::process::exit(1);
         }
     };

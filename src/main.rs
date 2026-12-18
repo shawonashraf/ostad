@@ -11,6 +11,7 @@ use anyhow::{Result, bail};
 use clap::Parser;
 
 use cli::{Cli, Command};
+use shagred::Shagred;
 
 fn main() {
     if let Err(err) = run() {
@@ -23,7 +24,7 @@ fn run() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::Setup => cmd_setup(),
-        Command::Call { agent, extra } => cmd_call(&agent, &extra),
+        Command::Call { shagred, extra } => cmd_call(shagred, &extra),
         Command::List => cmd_list(),
         Command::Remove { name } => cmd_remove(&name),
     }
@@ -46,13 +47,7 @@ fn cmd_setup() -> Result<()> {
     Ok(())
 }
 
-fn cmd_call(agent: &str, extra: &[String]) -> Result<()> {
-    if !shagred::is_known(agent) {
-        bail!(
-            "unknown shagred '{agent}'; ostad knows: {}",
-            shagred::KNOWN_SHAGREDS.join(", ")
-        );
-    }
+fn cmd_call(shagred: Shagred, extra: &[String]) -> Result<()> {
     let config = config::load()?;
     if config.providers.is_empty() {
         bail!("No providers yet. Run `ostad setup` to add one.");
@@ -76,8 +71,8 @@ fn cmd_call(agent: &str, extra: &[String]) -> Result<()> {
                 model: sel.model.id,
                 context_window: sel.model.context_window,
             };
-            let env = shagred::prepare(agent, &spec, &config::runtime_root()?)?;
-            runner::run(agent, extra, &env);
+            let env = shagred::prepare(shagred, &spec, &config::runtime_root()?)?;
+            runner::run(shagred, extra, &env);
         }
     }
     Ok(())
