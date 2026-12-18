@@ -2,7 +2,10 @@
 name = "ostad"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.88"
 description = "Director CLI that launches coding-agent shagreds (claude, codex, vibe) with provider-based model configurations"
+license = "MIT"
+repository = "https://github.com/shawonashraf/ostad"
 
 [dependencies]
 anyhow = "1"

@@ -135,6 +135,11 @@ impl Wizard {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return KeyResult::Cancelled;
         }
+        // Other Control combinations are shortcuts, not text: without this
+        // guard Ctrl+A would insert an 'a' into the field being edited.
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return KeyResult::Stay;
+        }
         match self.step {
             Step::ProviderList => self.provider_list_keys(key),
             Step::Name => self.text_step_keys(key, TextStep::Name),
@@ -460,12 +465,16 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     } else {
         w.input.clone()
     };
+    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
+    // The cursor always sits at the end of the buffer, so a long value is
+    // shown as a tail that fits the row instead of being clipped mid-input.
+    let label_width = label.chars().count() + 2; // "Label: "
+    let input_width = (chunks[0].width as usize).saturating_sub(label_width + 1); // cursor cell
     let line = Line::from(vec![
         Span::raw(format!("{label}: ")),
-        Span::raw(display),
+        Span::raw(tail_window(&display, input_width)),
         Span::styled("█", Style::new().fg(Color::Black).bg(Color::White)),
     ]);
-    let chunks = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).split(area);
     frame.render_widget(Paragraph::new(line), chunks[0]);
 
     let hint = match w.step {
@@ -484,6 +493,19 @@ fn render_text_input(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
             chunks[1],
         );
     }
+}
+
+/// Show the end of a long input so the cursor stays visible: when the text
+/// does not fit `width` cells, keep a tail and mark the hidden prefix with
+/// an ellipsis.
+fn tail_window(text: &str, width: usize) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    if width == 0 || chars.len() <= width {
+        return text.to_string();
+    }
+    let keep = width - 1; // one cell for the ellipsis
+    let start = chars.len() - keep;
+    format!("…{}", chars[start..].iter().collect::<String>())
 }
 
 fn render_conn_test(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
@@ -580,6 +602,7 @@ fn draw_hints(frame: &mut ratatui::Frame<'_>, area: Rect, w: &Wizard) {
     let hint = match w.step {
         Step::ProviderList => "↑/↓ move · Enter/Tab select · Esc/Ctrl+C quit",
         Step::Name if w.providers.is_empty() => "Enter/Tab next · Esc/Ctrl+C quit",
+        Step::Review => "y/Enter save · n/Esc cancel · Shift+Tab back",
         _ => "Enter/Tab next · Shift+Tab back · Esc/Ctrl+C quit",
     };
     frame.render_widget(
@@ -650,7 +673,7 @@ mod tests {
         press(&mut w, KeyCode::Enter);
         type_into(&mut w, "http://localhost:2023/litellm");
         press(&mut w, KeyCode::Enter);
-        type_into(&mut w, "sk-…9f0e");
+        type_into(&mut w, "sk-abcdefghij9f0e");
         press(&mut w, KeyCode::Enter);
         assert!(matches!(w.step, Step::ConnTest));
         w.finish_fetch(Ok(models()));
@@ -662,9 +685,45 @@ mod tests {
             "review must show the masked key: {rows:?}"
         );
         assert!(
-            !rows.iter().any(|row| row.contains("sk-…9f0e")),
+            !rows.iter().any(|row| row.contains("sk-abcdefghij9f0e")),
             "review must never show the full key: {rows:?}"
         );
+    }
+
+    #[test]
+    fn control_keys_do_not_type_into_text_fields() {
+        let mut w = Wizard::new(vec![]);
+        for c in ['a', 'u', 'w'] {
+            w.handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
+        }
+        assert!(w.input.is_empty(), "Control+letter must not insert text: {:?}", w.input);
+        type_into(&mut w, "ok");
+        assert_eq!(w.input, "ok", "ordinary typing must still work");
+        assert!(matches!(
+            w.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            KeyResult::Cancelled
+        ));
+    }
+
+    #[test]
+    fn long_input_keeps_the_typed_tail_visible() {
+        assert_eq!(tail_window("short", 10), "short");
+        assert_eq!(tail_window("abcdef", 6), "abcdef");
+        assert_eq!(tail_window("abcdefghij", 4), "…hij");
+
+        let mut w = Wizard::new(vec![]);
+        type_into(&mut w, "local");
+        press(&mut w, KeyCode::Enter);
+        let long = "http://localhost:2023/litellm/v1/with/a/very/long/path/tail";
+        type_into(&mut w, long);
+        let rows = rendered_rows(&w);
+        let row = rows
+            .iter()
+            .find(|row| row.contains("Base URL: "))
+            .unwrap_or_else(|| panic!("no Base URL input row: {rows:?}"));
+        assert!(row.contains('…'), "long input must mark the hidden prefix: {row:?}");
+        assert!(row.contains("tail"), "the end of the input must stay visible: {row:?}");
+        assert!(!row.contains(long), "the start must scroll out of view: {row:?}");
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 /// One model the endpoint advertises. `context_window` is None when the
@@ -15,15 +15,16 @@ pub struct ModelInfo {
     pub context_window: Option<i64>,
 }
 
+/// Upper bound for a `/models` response body. A listing costs a few bytes
+/// per model, so 1 MiB is far beyond any real endpoint; the cap keeps a
+/// broken or hostile server from streaming an unbounded body into memory.
+const MAX_LISTING_BYTES: u64 = 1024 * 1024;
+
 /// Fetch the endpoint's model listing. Errors name the base URL and what
 /// went wrong, because the model picker and the setup wizard show them to
 /// the user verbatim.
 pub fn list_models(base_url: &str, api_key: &str) -> Result<Vec<ModelInfo>> {
-    let body = match fetch_models(base_url, api_key) {
-        Ok(body) => body,
-        Err(ureq::Error::StatusCode(code)) => bail!("endpoint {base_url} returned HTTP {code}"),
-        Err(err) => bail!("could not reach {base_url}: {err}"),
-    };
+    let body = fetch_models(base_url, api_key)?;
     parse_models(&body).with_context(|| format!("could not parse the model listing at {base_url}"))
 }
 
@@ -38,7 +39,7 @@ fn models_url(base_url: &str) -> String {
     }
 }
 
-fn fetch_models(base_url: &str, api_key: &str) -> Result<String, ureq::Error> {
+fn fetch_models(base_url: &str, api_key: &str) -> Result<String> {
     let agent = ureq::Agent::config_builder()
         .timeout_connect(Some(Duration::from_secs(2)))
         .timeout_global(Some(Duration::from_secs(4)))
@@ -46,8 +47,19 @@ fn fetch_models(base_url: &str, api_key: &str) -> Result<String, ureq::Error> {
         .new_agent();
     let url = models_url(base_url);
     let auth = format!("Bearer {api_key}");
-    let mut resp = agent.get(url).header("Authorization", &auth).call()?;
-    resp.body_mut().read_to_string()
+    let mut resp = agent
+        .get(url)
+        .header("Authorization", &auth)
+        .call()
+        .map_err(|err| match err {
+            ureq::Error::StatusCode(code) => anyhow!("endpoint {base_url} returned HTTP {code}"),
+            err => anyhow!("could not reach {base_url}: {err}"),
+        })?;
+    resp.body_mut()
+        .with_config()
+        .limit(MAX_LISTING_BYTES)
+        .read_to_string()
+        .with_context(|| format!("could not read the model listing from {base_url}"))
 }
 
 /// Turn a `/models`-style JSON body into a model list. Entries without a
@@ -141,5 +153,44 @@ mod tests {
     fn unreachable_endpoint_is_a_fast_clear_error() {
         let err = list_models("http://127.0.0.1:1", "k").unwrap_err().to_string();
         assert!(err.contains("127.0.0.1:1"), "{err}");
+    }
+
+    /// Serve one HTTP response on a loopback socket and return its base URL.
+    /// Loopback only: the suite never touches an external network.
+    fn serve_once(status: &str, body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let status = status.to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = stream.read(&mut request);
+            let head = format!(
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            // The client may stop reading at the body limit and hang up.
+            let _ = stream.write_all(head.as_bytes());
+            let _ = stream.write_all(&body);
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn http_status_is_named_in_the_error() {
+        let base = serve_once("401 Unauthorized", b"{}".to_vec());
+        let err = list_models(&base, "k").unwrap_err().to_string();
+        assert!(err.contains("returned HTTP 401"), "{err}");
+        assert!(err.contains(&base), "{err}");
+    }
+
+    #[test]
+    fn oversized_listing_is_rejected() {
+        let base = serve_once("200 OK", vec![b' '; (MAX_LISTING_BYTES + 1) as usize]);
+        let err = format!("{:#}", list_models(&base, "k").unwrap_err());
+        assert!(err.contains("could not read the model listing"), "{err}");
+        assert!(err.contains(&base), "{err}");
     }
 }

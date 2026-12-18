@@ -36,7 +36,7 @@ Picker flow: with more than one provider, pick one (exactly one provider skips t
 
 ### `ostad list`
 
-Table with NAME, BASE URL, API KEY (masked: `sk-...xxxx`, `****` if shorter than 8 chars).
+Table with NAME, BASE URL, API KEY (masked: `sk-...xxxx`; `****` when the key is too short to hide at least half of its characters).
 
 ### `ostad remove <name>`
 
@@ -55,6 +55,10 @@ Deletes the provider named `<name>` (see `ostad list`). Errors when the name is 
 
 - API keys: plaintext in the file, displayed masked only.
 - Runtime: `$HOME/.config/ostad/runtime/<provider>/<agent>/config.toml` for codex and vibe.
+- Every save rewrites the whole file, so hand-written comments and formatting in
+  `config.toml` do not survive `ostad setup` or `ostad remove`. Hand-edited values
+  are validated on load: names must be trimmed and traversal-free, and base URLs
+  and keys must be non-empty with no stray whitespace.
 
 ## Launch details per shagred
 

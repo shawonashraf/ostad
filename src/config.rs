@@ -44,19 +44,46 @@ impl Provider {
 
 /// Name rules for providers: the name becomes a runtime directory name and
 /// the CLI argument for `ostad remove <name>`, so it must be non-empty,
-/// contain no `/`, and not be `.` or `..`. Shared by `Provider::new` and
-/// re-checked at load time so hand-edited files cannot smuggle in
-/// path-traversal names.
+/// trimmed, contain no `/`, and not be `.` or `..`. `Provider::new` trims
+/// user input before calling this; `load_at` passes the stored string
+/// unchanged, so a hand-edited padded name is rejected rather than becoming
+/// a provider the CLI can never address.
 fn validate_name(name: &str) -> Result<(), String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if name != name.trim() {
+        return Err(format!(
+            "provider name '{name}' must not have leading or trailing whitespace"
+        ));
+    }
+    if name.is_empty() {
         return Err(format!("provider name '{name}' must not be empty"));
     }
-    if trimmed.contains('/') {
+    if name.contains('/') {
         return Err(format!("provider name '{name}' must not contain '/'"));
     }
-    if trimmed == "." || trimmed == ".." {
+    if name == "." || name == ".." {
         return Err(format!("provider name '{name}' must not be '.' or '..'"));
+    }
+    Ok(())
+}
+
+/// Re-check a provider read from disk against the invariants `Provider::new`
+/// guarantees for CLI input. A hand-edited file that breaks them could store
+/// an empty key or a URL with stray whitespace that no launch could use.
+fn validate_stored_provider(provider: &Provider) -> Result<(), String> {
+    validate_name(&provider.name)?;
+    for (field, value) in [
+        ("base_url", provider.base_url.as_str()),
+        ("api_key", provider.api_key.as_str()),
+    ] {
+        if value.trim().is_empty() {
+            return Err(format!("provider '{}' has an empty {field}", provider.name));
+        }
+        if value != value.trim() {
+            return Err(format!(
+                "provider '{}' has a {field} with leading or trailing whitespace",
+                provider.name
+            ));
+        }
     }
     Ok(())
 }
@@ -119,8 +146,8 @@ pub fn load() -> Result<Config> {
 }
 
 /// Load the config from `path`. A missing file loads as the default (empty)
-/// config; malformed TOML, unknown top-level keys, invalid provider names, or
-/// duplicate provider names are errors that name the path.
+/// config; malformed TOML, unknown top-level keys, invalid provider names or
+/// fields, and duplicate provider names are errors that name the path.
 pub fn load_at(path: &Path) -> Result<Config> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
@@ -135,8 +162,8 @@ pub fn load_at(path: &Path) -> Result<Config> {
         .with_context(|| format!("could not parse {}", path.display()))?;
     let mut seen = HashSet::new();
     for provider in &cfg.providers {
-        if let Err(err) = validate_name(&provider.name) {
-            bail!("invalid provider name in {}: {err}", path.display());
+        if let Err(err) = validate_stored_provider(provider) {
+            bail!("invalid provider in {}: {err}", path.display());
         }
         if !seen.insert(provider.name.as_str()) {
             bail!(
@@ -302,13 +329,39 @@ mod tests {
     fn hand_edited_bad_provider_names_are_rejected() {
         let tmp = tempfile::TempDir::new().unwrap();
         let path = tmp.path().join("config.toml");
-        for bad in ["../../evil", "work/laptop", ".", "..", "   "] {
+        for bad in ["../../evil", "work/laptop", ".", "..", "   ", " padded", "padded "] {
             std::fs::write(&path, format!(
                 "[[provider]]\nname = \"{bad}\"\nbase_url = \"u\"\napi_key = \"k\"\n"
             )).unwrap();
             let err = format!("{:#}", load_at(&path).unwrap_err());
             assert!(err.contains(&path.display().to_string()), "{err}");
             assert!(err.contains(bad), "{err}");
+        }
+        std::fs::write(&path, "[[provider]]\nname = \"ok\"\nbase_url = \"u\"\napi_key = \"k\"\n").unwrap();
+        assert_eq!(load_at(&path).unwrap().providers.len(), 1);
+    }
+
+    #[test]
+    fn hand_edited_empty_or_padded_fields_are_rejected() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let cases = [
+            ("base_url = \"\"", "empty base_url"),
+            ("base_url = \"   \"", "empty base_url"),
+            ("api_key = \"\"", "empty api_key"),
+            ("base_url = \" http://h\"", "base_url with leading or trailing whitespace"),
+            ("api_key = \"k \"", "api_key with leading or trailing whitespace"),
+        ];
+        for (field, needle) in cases {
+            let other = if field.starts_with("base_url") {
+                "api_key = \"k\""
+            } else {
+                "base_url = \"u\""
+            };
+            std::fs::write(&path, format!("[[provider]]\nname = \"ok\"\n{field}\n{other}\n")).unwrap();
+            let err = format!("{:#}", load_at(&path).unwrap_err());
+            assert!(err.contains(&path.display().to_string()), "{err}");
+            assert!(err.contains(needle), "{err}");
         }
         std::fs::write(&path, "[[provider]]\nname = \"ok\"\nbase_url = \"u\"\napi_key = \"k\"\n").unwrap();
         assert_eq!(load_at(&path).unwrap().providers.len(), 1);
