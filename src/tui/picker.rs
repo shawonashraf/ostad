@@ -81,7 +81,7 @@ impl Picker {
     fn handle_key(&mut self, key: KeyEvent) -> PickerEvent {
         match self.step {
             Step::ProviderList => self.provider_list_keys(key),
-            // The fetch is synchronous and bounded (2s connect / 4s global),
+            // The fetch is synchronous and bounded (10s connect / 10s global),
             // so there is nothing to interrupt.
             Step::Fetching => PickerEvent::Stay,
             Step::ModelList => self.model_list_keys(key),

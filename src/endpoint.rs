@@ -41,8 +41,8 @@ fn models_url(base_url: &str) -> String {
 
 fn fetch_models(base_url: &str, api_key: &str) -> Result<String> {
     let agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(2)))
-        .timeout_global(Some(Duration::from_secs(4)))
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(10)))
         .build()
         .new_agent();
     let url = models_url(base_url);
