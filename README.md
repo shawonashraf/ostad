@@ -19,14 +19,14 @@ cargo install --git https://github.com/shawonashraf/ostad.git
 
 Sets up your provider with a base url and api key. You can also run `setup` to add new providers.
 
-### `ostad call <agent>`
+### `ostad call shagred=<name>`
 
 ```sh
-ostad call claude
-ostad call codex -- --continue
+ostad call shagred=claude
+ostad call shagred=codex -- --continue
 ```
 
-- `agent` is one of `claude`, `codex`, `vibe`.
+- `shagred=<name>`: `name` is one of `claude`, `codex`, `vibe`; the `shagred=` prefix is required — a bare or unknown name is rejected at parse time.
 - Spawns the agent with inherited stdio, propagates its exit code.
 - Exits 127 if the agent binary is not on `$PATH`.
 - Args after `--` are forwarded verbatim to the agent.
