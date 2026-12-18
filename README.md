@@ -17,7 +17,7 @@ cargo install --git https://github.com/shawonashraf/ostad.git
 
 ### `ostad setup`
 
-Sets up your provider with a base url and api key.
+Sets up your provider with a base url and api key. You can also run `setup` to add new providers.
 
 ### `ostad call <agent>`
 
