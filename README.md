@@ -2,7 +2,7 @@
 
 > A cli which launches coding agents ("shagreds": claude, codex, vibe) with local or custom LLM configs.
 
-![manna][./images/manna.png]
+![manna](./images/manna.png)
 
  Ostad is the Bangla word for a ring leader. Ostad calls his lackeys (shagreds) to get something done. This CLI is a caller for coding agents or shagreds with custom configs.
 
