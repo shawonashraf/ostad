@@ -1,22 +1,24 @@
 # ostad
 
+> A cli which launches coding agents ("shagreds": claude, codex, vibe) with local or custom LLM configs.
+
 ![manna][./images/manna.png]
 
-CLI that launches coding agents ("shagreds": claude, codex, vibe) with local or custom LLM configs.
+ Ostad is the Bangla word for a ring leader. Ostad calls his lackeys (shagreds) to get something done. This CLI is a caller for coding agents or shagreds with custom configs.
 
 
 
 ## Build
 
 ```sh
-cargo build --release   # Rust 2024 edition
+cargo build --release
 ```
 
 ## Commands
 
 ### `ostad setup`
 
-ratatui wizard: pick an existing provider to edit, or add a new one — name, base URL, API key (masked input). Between the API key and the review step, a best-effort connection test fetches the model listing and reports how many models were found; on failure it shows a warning but saving is never blocked. Review, then save (saving a provider whose name already exists updates it). Needs an interactive terminal. Keys: up/down, Enter/Tab next, Shift+Tab back, Esc/Ctrl+C cancel.
+Sets up your provider with a base url and api key.
 
 ### `ostad call <agent>`
 
