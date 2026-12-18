@@ -7,11 +7,10 @@
  Ostad is the Bangla word for a ring leader. Ostad calls his lackeys (shagreds) to get something done. This CLI is a caller for coding agents or shagreds with custom configs.
 
 
+## Install
 
-## Build
-
-```sh
-cargo build --release
+```bash
+cargo install --git https://github.com/shawonashraf/ostad.git
 ```
 
 ## Commands
@@ -86,6 +85,14 @@ codex v0.119+ ignores `OPENAI_BASE_URL`.
 
 ## Development
 
+
+### Build
+
+```sh
+cargo build --release
+```
+
+### Test
 ```sh
 cargo test
 cargo clippy --all-targets -- -D warnings
